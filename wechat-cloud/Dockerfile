@@ -7,8 +7,11 @@ ENV DEBIAN_FRONTEND=noninteractive \
     DISPLAY=:99 RESOLUTION=1280x800 HOME=/home/wechat \
     QT_ACCESSIBILITY=1 GTK_MODULES=gail:atk-bridge NO_AT_BRIDGE=0
 
-# 国内服务器可把 deb.debian.org 换成 mirrors.aliyun.com 加速
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# apt 源默认走阿里云镜像（国内服务器 deb.debian.org 极慢）；海外可 --build-arg APT_MIRROR=deb.debian.org
+ARG APT_MIRROR=mirrors.aliyun.com
+RUN sed -i "s|deb.debian.org|${APT_MIRROR}|g; s|security.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources 2>/dev/null; \
+    sed -i "s|deb.debian.org|${APT_MIRROR}|g; s|security.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list 2>/dev/null; \
+    apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl locales tzdata procps psmisc gosu \
       xvfb x11vnc novnc websockify openbox dbus-x11 x11-utils \
       at-spi2-core python3 python3-pyatspi python3-gi gir1.2-atspi-2.0 \
