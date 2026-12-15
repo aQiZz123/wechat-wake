@@ -12,6 +12,8 @@ Secrets come from environment variables only:
                        so renames in the web admin take effect live
     WXPUSHER_SPT       WxPusher simple-push token (SPT_...)
     WXPUSHER_CLICK_URL default weixin://  (tap notification -> open WeChat)
+    LOGIN_ALERT_AFTER_SEC 曾登录后会话行持续为 0 达此秒数判定掉线并
+                       提醒手机 (默认 180; 0 = 关闭掉线提醒)
 With neither RELAY_URL nor WXPUSHER_SPT set it runs in dry-run print mode.
 
 Optional trigger: --db-glob '/home/wechat/**/message_*.db' stats those files
@@ -129,6 +131,78 @@ def push_events(events: list[Event], dry_run: bool = False) -> None:
             print(f"[wxpusher] 推送失败: {exc}", file=sys.stderr, flush=True)
 
 
+class LoginMonitor:
+    """登录状态机: 以会话行数判定登录态。
+
+    - 从未见过会话行 (首次部署待扫码) 不报掉线;
+    - 曾登录 (会话行>0) 后持续为 0 达 threshold 秒 -> 报一次
+      login_expired (容器/微信重启的短暂闪断被阈值过滤);
+    - 掉线提醒后会话行恢复 >0 -> 报一次 login_restored。
+    threshold<=0 时禁用。
+    """
+
+    def __init__(self, threshold: float = 180.0):
+        self.threshold = threshold
+        self.ever_logged_in = False
+        self.zero_since: float | None = None
+        self.alerted = False
+
+    def update(self, now: float, session_count: int) -> str | None:
+        if self.threshold <= 0:
+            return None
+        if session_count > 0:
+            self.ever_logged_in = True
+            self.zero_since = None
+            if self.alerted:
+                self.alerted = False
+                return "login_restored"
+            return None
+        if not self.ever_logged_in or self.alerted:
+            return None
+        if self.zero_since is None:
+            self.zero_since = now
+            return None
+        if now - self.zero_since >= self.threshold:
+            self.alerted = True
+            return "login_expired"
+        return None
+
+
+def push_login_event(event_type: str, dry_run: bool = False) -> None:
+    """掉线/恢复提醒: 只走 RELAY_URL (wake-server), 不走 WxPusher。"""
+    acct_id, acct_name = account_info()
+    label = acct_name or acct_id or "主账号"
+    if event_type == "login_expired":
+        title = f"[{label}] 云端微信已掉线"
+        text = f"账号「{label}」已掉线，请打开 Web 后台重新扫码登录。掉线期间新消息不会唤醒手机。"
+    else:
+        title = f"[{label}] 云端微信已恢复"
+        text = f"账号「{label}」已重新登录，新消息唤醒恢复正常。"
+    relay_url = os.environ.get("RELAY_URL", "").strip()
+    if dry_run or not relay_url:
+        print(f"[dry-run] {event_type} {title} {text}", flush=True)
+        return
+    headers = {}
+    token = os.environ.get("RELAY_TOKEN", "").strip()
+    if token:
+        headers["X-Relay-Token"] = token
+    payload = {
+        "source": "wechat-atspi",
+        "type": event_type,
+        "account": {"id": acct_id, "name": acct_name},
+        "account_id": acct_id,
+        "account_name": acct_name,
+        "title": title[:90],
+        "text": text[:256],
+    }
+    try:
+        status, resp = post_json(relay_url, payload, headers)
+        print(f"[relay] {event_type} HTTP {status} {resp}", flush=True)
+    except Exception as exc:
+        print(f"[relay] {event_type} 推送失败: {exc}",
+              file=sys.stderr, flush=True)
+
+
 def db_signature(patterns: list[str]) -> tuple:
     sig = []
     for pattern in patterns:
@@ -181,6 +255,12 @@ def main() -> int:
         print("警告：没识别出会话行，将退化为“新文本出现”弱信号模式。"
               "建议先看 probe.py 的判定。", flush=True)
 
+    try:
+        alert_after = float(os.environ.get("LOGIN_ALERT_AFTER_SEC", "180"))
+    except ValueError:
+        alert_after = 180.0
+    login_monitor = LoginMonitor(threshold=alert_after)
+    login_monitor.update(time.monotonic(), len(prev_entries))
     debouncer = Debouncer(quiet=args.quiet)
     last_db_sig = db_signature(args.db_glob)
     last_poll = time.monotonic()
@@ -207,8 +287,14 @@ def main() -> int:
             continue
         if root is None:
             print("微信应用从无障碍总线消失（可能重启中），等待…", flush=True)
+            ev = login_monitor.update(now, 0)
+            if ev:
+                push_login_event(ev, dry_run=args.dry_run)
             continue
         entries = extract_entries(root)
+        ev = login_monitor.update(now, len(entries))
+        if ev:
+            push_login_event(ev, dry_run=args.dry_run)
         if entries or prev_entries:
             events = diff_entries(prev_entries, entries)
             prev_entries = entries

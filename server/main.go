@@ -1,7 +1,9 @@
 // wake-server: 服务器端唤醒信号服务。
 // watcher POST /wake -> 广播给所有已连接的手机守护进程 (SSE 长连接)。
 // 多账号: 多个微信容器的 watcher 可并发 POST, 事件可带 account_id/account_name,
-// 仅用于日志与后台区分账号; 手机端协议不变 (仍只收到 wake 事件)。
+// 用于日志与后台区分账号。payload 可带 type: wake (默认, 兼容旧 payload) /
+// login_expired / login_restored (云端微信掉线/恢复提醒), SSE event 名与
+// type 相同, data 为 JSON (含 account/title/text); 旧手机端只认 wake, 不受影响。
 // 鉴权: Authorization: Bearer <TOKEN> 或 X-Relay-Token: <TOKEN>
 package main
 
@@ -22,12 +24,18 @@ import (
 var (
 	token   = os.Getenv("WAKE_TOKEN")
 	mu      sync.Mutex
-	clients = map[chan string]bool{}
+	clients = map[chan sseMsg]bool{}
 	recent  []wakeEvent // 最近唤醒事件 (内存, 最多 50 条)
 )
 
+type sseMsg struct {
+	event string
+	data  string
+}
+
 type wakeEvent struct {
 	Time        string `json:"time"`
+	Type        string `json:"type,omitempty"`
 	AccountID   string `json:"account_id,omitempty"`
 	AccountName string `json:"account_name,omitempty"`
 	Clients     int    `json:"clients"`
@@ -47,7 +55,7 @@ func authed(r *http.Request) bool {
 	return subtle.ConstantTimeCompare([]byte(got), []byte(token)) == 1
 }
 
-func broadcast(msg string) int {
+func broadcast(msg sseMsg) int {
 	mu.Lock()
 	defer mu.Unlock()
 	n := 0
@@ -62,25 +70,39 @@ func broadcast(msg string) int {
 }
 
 // sanitize 清理账号标识, 防日志注入: 去控制字符, 限长 32 字。
-func sanitize(s string) string {
+func sanitize(s string) string { return sanitizeN(s, 32) }
+
+func sanitizeN(s string, max int) string {
 	s = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return -1
 		}
 		return r
 	}, strings.TrimSpace(s))
-	if r := []rune(s); len(r) > 32 {
-		s = string(r[:32])
+	if r := []rune(s); len(r) > max {
+		s = string(r[:max])
 	}
 	return s
 }
 
-func parseAccount(r *http.Request) (id, name string) {
+type wakePayload struct {
+	Type        string
+	AccountID   string
+	AccountName string
+	Title       string
+	Text        string
+}
+
+func parsePayload(r *http.Request) wakePayload {
+	out := wakePayload{Type: "wake"}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
 	if err != nil || len(body) == 0 {
-		return "", ""
+		return out
 	}
 	var payload struct {
+		Type        string `json:"type"`
+		Title       string `json:"title"`
+		Text        string `json:"text"`
 		AccountID   string `json:"account_id"`
 		AccountName string `json:"account_name"`
 		Account     struct {
@@ -89,16 +111,24 @@ func parseAccount(r *http.Request) (id, name string) {
 		} `json:"account"`
 	}
 	if json.Unmarshal(body, &payload) != nil {
-		return "", ""
+		return out
 	}
-	id, name = payload.AccountID, payload.AccountName
-	if id == "" {
-		id = payload.Account.ID
+	switch payload.Type { // 白名单, 防 event 名注入
+	case "login_expired", "login_restored":
+		out.Type = payload.Type
 	}
-	if name == "" {
-		name = payload.Account.Name
+	out.AccountID, out.AccountName = payload.AccountID, payload.AccountName
+	if out.AccountID == "" {
+		out.AccountID = payload.Account.ID
 	}
-	return sanitize(id), sanitize(name)
+	if out.AccountName == "" {
+		out.AccountName = payload.Account.Name
+	}
+	out.AccountID = sanitize(out.AccountID)
+	out.AccountName = sanitize(out.AccountName)
+	out.Title = sanitizeN(payload.Title, 90)
+	out.Text = sanitizeN(payload.Text, 256)
+	return out
 }
 
 func main() {
@@ -122,25 +152,27 @@ func main() {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		acctID, acctName := parseAccount(r)
-		n := broadcast("wake")
+		pl := parsePayload(r)
+		data, _ := json.Marshal(map[string]string{
+			"type": pl.Type, "account_id": pl.AccountID,
+			"account_name": pl.AccountName,
+			"title":        pl.Title, "text": pl.Text,
+		})
+		n := broadcast(sseMsg{event: pl.Type, data: string(data)})
 		mu.Lock()
 		recent = append(recent, wakeEvent{
 			Time:        time.Now().Format(time.RFC3339),
-			AccountID:   acctID,
-			AccountName: acctName,
+			Type:        pl.Type,
+			AccountID:   pl.AccountID,
+			AccountName: pl.AccountName,
 			Clients:     n,
 		})
 		if len(recent) > 50 {
 			recent = recent[len(recent)-50:]
 		}
 		mu.Unlock()
-		if acctID != "" || acctName != "" {
-			log.Printf("wake broadcast to %d client(s) account=%s name=%s",
-				n, acctID, acctName)
-		} else {
-			log.Printf("wake broadcast to %d client(s)", n)
-		}
+		log.Printf("%s broadcast to %d client(s) account=%s name=%s",
+			pl.Type, n, pl.AccountID, pl.AccountName)
 		fmt.Fprintf(w, `{"ok":true,"clients":%d}`, n)
 	})
 	// 最近事件 (需鉴权, 后台仪表盘用; 不公开账号名)
@@ -166,7 +198,7 @@ func main() {
 			http.Error(w, "no flush", http.StatusInternalServerError)
 			return
 		}
-		ch := make(chan string, 8)
+		ch := make(chan sseMsg, 8)
 		mu.Lock()
 		clients[ch] = true
 		mu.Unlock()
@@ -191,7 +223,7 @@ func main() {
 				fmt.Fprint(w, "event: ping\ndata: {}\n\n")
 				fl.Flush()
 			case msg := <-ch:
-				fmt.Fprintf(w, "event: %s\ndata: {}\n\n", msg)
+				fmt.Fprintf(w, "event: %s\ndata: %s\n\n", msg.event, msg.data)
 				fl.Flush()
 			}
 		}

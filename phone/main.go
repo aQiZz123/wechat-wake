@@ -1,13 +1,17 @@
 // wake-client: 手机端守护进程（Magisk 模块内，root 运行）。
-// 与服务器 wake-server 保持 SSE 长连接，收到 wake 事件后唤醒微信。
+// 与服务器 wake-server 保持 SSE 长连接，收到 wake 事件后唤醒微信；
+// 收到 login_expired/login_restored (云端微信掉线/恢复) 时弹本地通知提醒
+// 去后台重新扫码，不唤醒微信。
 //
 // 配置（热加载，改完自动重连，无需重启手机）：
-//   优先 /data/adb/wechat-wake/config.env（模块目录外，更新模块不覆盖）
-//   其次 模块目录 config.env（install.sh 预填版放这里）
+//
+//	优先 /data/adb/wechat-wake/config.env（模块目录外，更新模块不覆盖）
+//	其次 模块目录 config.env（install.sh 预填版放这里）
+//
 // 设置方式：
-//   1. 手机浏览器打开 http://127.0.0.1:18790 填服务器地址+令牌保存
-//   2. 直接编辑 /data/adb/wechat-wake/config.env
-//   3. Magisk App 里点本模块的「执行」按钮看当前配置与指引 (action.sh)
+//  1. 手机浏览器打开 http://127.0.0.1:18790 填服务器地址+令牌保存
+//  2. 直接编辑 /data/adb/wechat-wake/config.env
+//  3. Magisk App 里点本模块的「执行」按钮看当前配置与指引 (action.sh)
 package main
 
 import (
@@ -15,6 +19,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"html"
 	"net/http"
@@ -72,7 +77,7 @@ func loadConfig() bool {
 		}
 	}
 	// 环境变量可覆盖（便于测试）
-	for _, k := range []string{"SERVER_URL", "TOKEN", "WAKE_MODE", "WAKE_CMD", "COOLDOWN", "LOG_FILE"} {
+	for _, k := range []string{"SERVER_URL", "TOKEN", "WAKE_MODE", "WAKE_CMD", "NOTIFY_CMD", "COOLDOWN", "LOG_FILE"} {
 		if v := os.Getenv(k); v != "" {
 			parsed[k] = v
 		}
@@ -237,6 +242,43 @@ func wake() {
 	}
 }
 
+// notifyLogin 弹本地通知提示云端微信掉线/恢复 (不唤醒微信)。
+// NOTIFY_CMD 可注入自定义命令 (测试用), 占位符 {title} {text} 会被替换。
+func notifyLogin(event, data string) {
+	var pl struct {
+		AccountName string `json:"account_name"`
+		Title       string `json:"title"`
+		Text        string `json:"text"`
+	}
+	json.Unmarshal([]byte(data), &pl)
+	title := "微信唤醒"
+	text := pl.Text
+	if text == "" {
+		label := pl.AccountName
+		if label == "" {
+			label = "主账号"
+		}
+		if event == "login_expired" {
+			text = "云端微信账号「" + label + "」已掉线，请打开 Web 后台重新扫码登录"
+		} else {
+			text = "云端微信账号「" + label + "」已重新登录，唤醒恢复正常"
+		}
+	}
+	logf("%s received: %s", event, text)
+	if cmd := getCfg("NOTIFY_CMD"); cmd != "" {
+		cmd = strings.ReplaceAll(cmd, "{title}", title)
+		cmd = strings.ReplaceAll(cmd, "{text}", text)
+		run("sh", "-c", cmd)
+		return
+	}
+	// root 环境用系统通知命令; 失败只记日志 (run 已记录), 不崩溃。
+	// 不同 Android 版本参数略有差异, 依次尝试两种写法。
+	if run("cmd", "notification", "post", "-t", title, "wechat-wake", text) {
+		return
+	}
+	run("cmd", "notification", "post", "wechat-wake", text)
+}
+
 func connectOnce(ctx context.Context) error {
 	url := strings.TrimRight(getCfg("SERVER_URL"), "/") + "/events"
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
@@ -264,16 +306,21 @@ func connectOnce(ctx context.Context) error {
 	logf("connected to %s", url)
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 64*1024), 64*1024)
-	event := ""
+	event, data := "", ""
 	for sc.Scan() {
 		line := sc.Text()
 		if strings.HasPrefix(line, "event:") {
 			event = strings.TrimSpace(line[6:])
+		} else if strings.HasPrefix(line, "data:") {
+			data = strings.TrimSpace(line[5:])
 		} else if line == "" {
-			if event == "wake" {
+			switch event {
+			case "wake":
 				go wake()
+			case "login_expired", "login_restored":
+				go notifyLogin(event, data)
 			}
-			event = ""
+			event, data = "", ""
 		}
 	}
 	return sc.Err()
