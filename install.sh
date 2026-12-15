@@ -267,7 +267,7 @@ chmod 755 "$TMP_MOD/service.sh" "$TMP_MOD/uninstall.sh" "$TMP_MOD/bin/wake-clien
 chmod 600 "$TMP_MOD/config.env"
 rm -f "$MODULE_ZIP"
 if command -v zip >/dev/null 2>&1; then
-(cd "$TMP_MOD" && zip -qr "$MODULE_ZIP".)
+(cd "$TMP_MOD" && zip -qr "$MODULE_ZIP" .)
 elif command -v python3 >/dev/null 2>&1; then
 python3 - "$TMP_MOD" "$MODULE_ZIP" <<'PYEOF'
 import os, sys, zipfile
