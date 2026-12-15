@@ -9,6 +9,8 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.net.Uri;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.InputType;
 import android.view.View;
@@ -99,6 +101,27 @@ public class MainActivity extends Activity {
             }
         });
         root.addView(perm);
+
+        Button battery = button("关闭电池优化（锁屏不断连，必开）");
+        battery.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                try {
+                    PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                    if (pm != null && pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                        Toast.makeText(MainActivity.this, "已关闭电池优化", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            Uri.parse("package:" + getPackageName()));
+                    startActivity(i);
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this, "请到系统设置里把本 App 和微信都设为「无限制」",
+                            Toast.LENGTH_LONG).show();
+                }
+            }
+        });
+        root.addView(battery);
 
         Button test = button("发送测试唤醒");
         test.setOnClickListener(new View.OnClickListener() {

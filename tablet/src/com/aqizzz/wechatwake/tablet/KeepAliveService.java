@@ -10,6 +10,8 @@ import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.PowerManager;
+import android.net.wifi.WifiManager;
 import android.util.Log;
 
 /** 前台常驻服务：低优先级常驻通知，降低被系统/厂商杀后台的概率。 */
@@ -17,6 +19,8 @@ public class KeepAliveService extends Service {
     private static final String TAG = "WechatWakeTablet";
     private static final String CHANNEL_ID = "keepalive";
     private static final int NOTIF_ID = 1001;
+    private PowerManager.WakeLock wakeLock;
+    private WifiManager.WifiLock wifiLock;
 
     public static void start(Context ctx) {
         try {
@@ -35,6 +39,23 @@ public class KeepAliveService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        // 锁屏防休眠: CPU + WiFi 保持唤醒, 避免锁屏后微信通知/网络被冻结
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            if (pm != null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "wechatwake:tablet");
+                wakeLock.setReferenceCounted(false);
+                wakeLock.acquire();
+            }
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+            if (wm != null) {
+                wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "wechatwake:tablet");
+                wifiLock.setReferenceCounted(false);
+                wifiLock.acquire();
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "acquire locks failed: " + e.getMessage());
+        }
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (nm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationChannel ch = new NotificationChannel(
@@ -67,6 +88,13 @@ public class KeepAliveService extends Service {
             startForeground(NOTIF_ID, notif);
         }
         return START_STICKY;
+    }
+
+    @Override
+    public void onDestroy() {
+        try { if (wakeLock != null && wakeLock.isHeld()) wakeLock.release(); } catch (Exception ignored) {}
+        try { if (wifiLock != null && wifiLock.isHeld()) wifiLock.release(); } catch (Exception ignored) {}
+        super.onDestroy();
     }
 
     @Override
