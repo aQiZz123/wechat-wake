@@ -48,6 +48,7 @@ public final class WakeSender {
                 try {
                     JSONObject o = new JSONObject();
                     o.put("type", type);
+                    o.put("source", "tablet");
                     o.put("account_id", 0);
                     o.put("account_name", Prefs.accountName(app));
                     o.put("title", title == null ? "" : title);

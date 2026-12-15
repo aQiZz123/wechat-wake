@@ -44,8 +44,8 @@ echo "[1/5] aapt2 link"
   --manifest AndroidManifest.xml \
   --min-sdk-version 26 \
   --target-sdk-version 34 \
-  --version-code 2 \
-  --version-name 1.1
+  --version-code 3 \
+  --version-name 1.2
 
 echo "[2/5] javac"
 find src -name '*.java' > "$BUILD/sources.txt"

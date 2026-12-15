@@ -124,6 +124,7 @@ func sanitizeN(s string, max int) string {
 }
 
 type wakePayload struct {
+	Source      string
 	Type        string
 	AccountID   string
 	AccountName string
@@ -138,6 +139,7 @@ func parsePayload(r *http.Request) wakePayload {
 		return out
 	}
 	var payload struct {
+		Source      string `json:"source"`
 		Type        string `json:"type"`
 		Title       string `json:"title"`
 		Text        string `json:"text"`
@@ -162,11 +164,53 @@ func parsePayload(r *http.Request) wakePayload {
 	if out.AccountName == "" {
 		out.AccountName = payload.Account.Name
 	}
+	out.Source = sanitize(payload.Source)
 	out.AccountID = sanitize(out.AccountID)
 	out.AccountName = sanitize(out.AccountName)
 	out.Title = sanitizeN(payload.Title, 90)
 	out.Text = sanitizeN(payload.Text, 256)
 	return out
+}
+
+var pendingTablet = map[string]*time.Timer{}
+
+// sendEvent 广播并记录最近事件, 返回送达客户端数。
+func sendEvent(pl wakePayload) int {
+	data, _ := json.Marshal(map[string]string{
+		"type": pl.Type, "account_id": pl.AccountID,
+		"account_name": pl.AccountName,
+		"title":        pl.Title, "text": pl.Text,
+	})
+	n := broadcast(sseMsg{event: pl.Type, data: string(data)})
+	mu.Lock()
+	recent = append(recent, wakeEvent{
+		Time:        time.Now().Format(time.RFC3339),
+		Type:        pl.Type,
+		AccountID:   pl.AccountID,
+		AccountName: pl.AccountName,
+		Clients:     n,
+	})
+	if len(recent) > 50 {
+		recent = recent[len(recent)-50:]
+	}
+	mu.Unlock()
+	log.Printf("%s broadcast to %d client(s) account=%s name=%s source=%s",
+		pl.Type, n, pl.AccountID, pl.AccountName, pl.Source)
+	return n
+}
+
+// tabletHold 平板事件等待容器优先的秒数 (TABLET_HOLD_SEC 可覆盖, 0=不等待)。
+func tabletHold(typ string) time.Duration {
+	if v := os.Getenv("TABLET_HOLD_SEC"); v != "" {
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n >= 0 {
+			return time.Duration(n) * time.Second
+		}
+	}
+	if typ == "call" {
+		return 3 * time.Second
+	}
+	return 8 * time.Second
 }
 
 func main() {
@@ -191,32 +235,50 @@ func main() {
 			return
 		}
 		pl := parsePayload(r)
+		// 容器优先: 平板事件先扣住几秒, 容器同类事件到了就取消平板的;
+		// 容器没报 (掉线/PC 登录中) 才由平板兜底广播。
+		if pl.Source == "tablet" && (pl.Type == "wake" || pl.Type == "call") && tabletHold(pl.Type) > 0 {
+			mu.Lock()
+			if last, ok := lastSent[pl.Type]; ok && time.Since(last) < dedupWindow(pl.Type) {
+				mu.Unlock()
+				log.Printf("%s deduped tablet (container already sent)", pl.Type)
+				fmt.Fprint(w, `{"ok":true,"deduped":true}`)
+				return
+			}
+			if t, ok := pendingTablet[pl.Type]; ok {
+				t.Stop()
+			}
+			pending := pl
+			pendingTablet[pl.Type] = time.AfterFunc(tabletHold(pl.Type), func() {
+				mu.Lock()
+				delete(pendingTablet, pending.Type)
+				mu.Unlock()
+				if shouldSend(pending) {
+					log.Printf("%s tablet fallback after hold", pending.Type)
+					sendEvent(pending)
+				}
+			})
+			mu.Unlock()
+			log.Printf("%s tablet held %s waiting container priority", pl.Type, tabletHold(pl.Type))
+			fmt.Fprint(w, `{"ok":true,"held":true}`)
+			return
+		}
+		if pl.Type == "wake" || pl.Type == "call" {
+			mu.Lock()
+			if t, ok := pendingTablet[pl.Type]; ok {
+				t.Stop()
+				delete(pendingTablet, pl.Type)
+				log.Printf("%s container priority, tablet pending cancelled", pl.Type)
+			}
+			mu.Unlock()
+		}
 		if !shouldSend(pl) {
 			log.Printf("%s deduped (account=%s name=%s), skip broadcast",
 				pl.Type, pl.AccountID, pl.AccountName)
 			fmt.Fprint(w, `{"ok":true,"deduped":true}`)
 			return
 		}
-		data, _ := json.Marshal(map[string]string{
-			"type": pl.Type, "account_id": pl.AccountID,
-			"account_name": pl.AccountName,
-			"title":        pl.Title, "text": pl.Text,
-		})
-		n := broadcast(sseMsg{event: pl.Type, data: string(data)})
-		mu.Lock()
-		recent = append(recent, wakeEvent{
-			Time:        time.Now().Format(time.RFC3339),
-			Type:        pl.Type,
-			AccountID:   pl.AccountID,
-			AccountName: pl.AccountName,
-			Clients:     n,
-		})
-		if len(recent) > 50 {
-			recent = recent[len(recent)-50:]
-		}
-		mu.Unlock()
-		log.Printf("%s broadcast to %d client(s) account=%s name=%s",
-			pl.Type, n, pl.AccountID, pl.AccountName)
+		n := sendEvent(pl)
 		fmt.Fprintf(w, `{"ok":true,"clients":%d}`, n)
 	})
 	// 最近事件 (需鉴权, 后台仪表盘用; 不公开账号名)
