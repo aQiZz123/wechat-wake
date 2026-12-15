@@ -26,7 +26,45 @@ var (
 	mu      sync.Mutex
 	clients = map[chan sseMsg]bool{}
 	recent  []wakeEvent // 最近唤醒事件 (内存, 最多 50 条)
+	// 跨来源去重: 容器 watcher 与平板监听可能同时报同一条消息,
+	// 窗口内同类事件只广播第一次, 避免手机被重复唤醒。
+	lastSent = map[string]time.Time{}
 )
+
+// dedupWindow 各事件类型的去重窗口秒数 (DEDUP_SEC 可覆盖 wake)。
+func dedupWindow(typ string) time.Duration {
+	switch typ {
+	case "call":
+		return 30 * time.Second
+	case "login_expired", "login_restored":
+		return 60 * time.Second
+	default:
+		if v := os.Getenv("DEDUP_SEC"); v != "" {
+			var n int
+			if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n >= 0 {
+				return time.Duration(n) * time.Second
+			}
+		}
+		return 15 * time.Second
+	}
+}
+
+// shouldSend 判断事件是否应广播; wake/call 不分账号去重 (手机已被唤醒,
+// 会一次同步所有账号), 掉线/恢复按账号去重。
+func shouldSend(pl wakePayload) bool {
+	key := pl.Type
+	if pl.Type == "login_expired" || pl.Type == "login_restored" {
+		key += "|" + pl.AccountID + "|" + pl.AccountName
+	}
+	now := time.Now()
+	mu.Lock()
+	defer mu.Unlock()
+	if last, ok := lastSent[key]; ok && now.Sub(last) < dedupWindow(pl.Type) {
+		return false
+	}
+	lastSent[key] = now
+	return true
+}
 
 type sseMsg struct {
 	event string
@@ -153,6 +191,12 @@ func main() {
 			return
 		}
 		pl := parsePayload(r)
+		if !shouldSend(pl) {
+			log.Printf("%s deduped (account=%s name=%s), skip broadcast",
+				pl.Type, pl.AccountID, pl.AccountName)
+			fmt.Fprint(w, `{"ok":true,"deduped":true}`)
+			return
+		}
 		data, _ := json.Marshal(map[string]string{
 			"type": pl.Type, "account_id": pl.AccountID,
 			"account_name": pl.AccountName,
