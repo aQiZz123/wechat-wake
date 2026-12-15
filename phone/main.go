@@ -209,6 +209,46 @@ func wechatRunning() bool {
 	return exec.Command("pidof", "com.tencent.mm").Run() == nil
 }
 
+// wakeUsers 返回装了微信的 Android 用户 id 列表。
+// 小米应用分身是独立用户 (常见 999)，只唤醒主用户拉不起分身微信。
+// WAKE_USERS 可手动指定，如 "0,999"；默认自动探测，探测失败只用 0。
+func wakeUsers() []string {
+	if v := getCfg("WAKE_USERS"); v != "" {
+		var out []string
+		for _, u := range strings.Split(v, ",") {
+			if u = strings.TrimSpace(u); u != "" {
+				out = append(out, u)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	out, err := exec.Command("pm", "list", "users").CombinedOutput()
+	if err != nil {
+		return []string{"0"}
+	}
+	var users []string
+	for _, line := range strings.Split(string(out), "\n") {
+		// UserInfo{0:机主:13} / UserInfo{999:应用分身:800010}
+		i := strings.Index(line, "UserInfo{")
+		if i < 0 {
+			continue
+		}
+		rest := line[i+len("UserInfo{"):]
+		id := strings.SplitN(rest, ":", 2)[0]
+		pkgs, err := exec.Command("pm", "list", "packages", "--user", id, "com.tencent.mm").CombinedOutput()
+		if err == nil && strings.Contains(string(pkgs), "com.tencent.mm") {
+			users = append(users, id)
+		}
+	}
+	if len(users) == 0 {
+		return []string{"0"}
+	}
+	logf("wake users=%v", users)
+	return users
+}
+
 var lastWake time.Time
 
 func wake() {
@@ -241,14 +281,19 @@ func wake() {
 	if mode == "" {
 		mode = "auto"
 	}
+	users := wakeUsers()
 	broadcastWake := func() bool {
-		run("am", "broadcast", "-n", "com.tencent.mm/.booter.NotifyReceiver")
-		run("am", "startservice", "-n", "com.tencent.mm/.booter.CoreService")
+		for _, u := range users {
+			run("am", "broadcast", "--user", u, "-n", "com.tencent.mm/.booter.NotifyReceiver")
+			run("am", "startservice", "--user", u, "-n", "com.tencent.mm/.booter.CoreService")
+		}
 		time.Sleep(2 * time.Second)
 		return wechatRunning()
 	}
 	activityWake := func() bool {
-		run("am", "start", "-n", "com.tencent.mm/.ui.LauncherUI")
+		for _, u := range users {
+			run("am", "start", "--user", u, "-n", "com.tencent.mm/.ui.LauncherUI")
+		}
 		time.Sleep(2 * time.Second)
 		if getCfg("HOME_AFTER") != "0" {
 			run("input", "keyevent", "HOME")
