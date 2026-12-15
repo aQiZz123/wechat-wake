@@ -55,6 +55,7 @@ if [ "$(id -u)" = "0" ]; then
   exec gosu wechat "$0" "$@"
 fi
 
+rm -f "/tmp/.X${DISPLAY#:}-lock" "/tmp/.X11-unix/X${DISPLAY#:}" 2>/dev/null || true
 Xvfb "$DISPLAY" -screen 0 "${RESOLUTION}x24" -nolisten tcp &
 for _ in $(seq 1 50); do xdpyinfo -display "$DISPLAY" >/dev/null 2>&1 && break; sleep 0.2; done
 eval "$(dbus-launch --sh-syntax)"
