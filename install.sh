@@ -42,7 +42,16 @@ if [ ! -f "$SCRIPT_DIR/wechat-cloud/Dockerfile" ] || [ ! -d "$SCRIPT_DIR/magisk"
     *.tar.gz|*.tgz) TARBALL_URL="$REPO_URL" ;;
     *) TARBALL_URL="${REPO_URL%/}/archive/refs/heads/main.tar.gz" ;;
   esac
-  curl -fsSL "$TARBALL_URL" -o "$TMP_DL/repo.tar.gz" || { echo "[失败] 下载失败：$TARBALL_URL" >&2; exit 1; }
+  # 国内直连 GitHub 压缩包常卡住：依次试直连与镜像，单次限时避免无限等待
+  DL_OK=0
+  for DL_URL in "$TARBALL_URL" "https://gh-proxy.com/$TARBALL_URL" "https://ghproxy.net/$TARBALL_URL"; do
+    echo "[安装] 下载项目包：$DL_URL"
+    if curl -fsSL --connect-timeout 10 --max-time 120 "$DL_URL" -o "$TMP_DL/repo.tar.gz" && [ -s "$TMP_DL/repo.tar.gz" ]; then
+      DL_OK=1; break
+    fi
+    echo "[安装] 该地址下载失败，换下一个…" >&2
+  done
+  [ "$DL_OK" = "1" ] || { echo "[失败] 项目包下载失败，可手动下载仓库 zip 解压后运行 bash install.sh" >&2; exit 1; }
   tar xzf "$TMP_DL/repo.tar.gz" -C "$TMP_DL"
   EXTRACTED="$(find "$TMP_DL" -maxdepth 2 -name install.sh -type f | head -n1)"
   [ -n "$EXTRACTED" ] || { echo "[失败] 下载包里没找到 install.sh" >&2; exit 1; }
