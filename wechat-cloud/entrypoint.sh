@@ -90,7 +90,7 @@ if [ -f /run/secrets/relay.env ]; then
     unset WXPUSHER_SPT
     cd /opt/prototype
     while true; do
-      python3 watcher.py --interval 5 >> "$HOME/watcher.log" 2>&1
+      python3 watcher.py --interval 2 --quiet 1 >> "$HOME/watcher.log" 2>&1
       echo "[watcher] exited, restart in 10s" >> "$HOME/watcher.log"
       sleep 10
     done

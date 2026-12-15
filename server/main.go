@@ -114,7 +114,7 @@ func parsePayload(r *http.Request) wakePayload {
 		return out
 	}
 	switch payload.Type { // 白名单, 防 event 名注入
-	case "login_expired", "login_restored":
+	case "login_expired", "login_restored", "call":
 		out.Type = payload.Type
 	}
 	out.AccountID, out.AccountName = payload.AccountID, payload.AccountName

@@ -251,7 +251,10 @@ func wakeUsers() []string {
 
 var lastWake time.Time
 
-func wake() {
+func wake() { wakeMode("") }
+
+// wakeMode: forceMode 非空时强制唤醒方式 (来电用 activity)，且不吃冷却。
+func wakeMode(forceMode string) {
 	cooldown := 20 * time.Second
 	if v := getCfg("COOLDOWN"); v != "" {
 		var n int
@@ -259,7 +262,7 @@ func wake() {
 			cooldown = time.Duration(n) * time.Second
 		}
 	}
-	if time.Since(lastWake) < cooldown {
+	if forceMode == "" && time.Since(lastWake) < cooldown {
 		logf("cooldown, skip wake")
 		return
 	}
@@ -277,7 +280,10 @@ func wake() {
 	run("am", "set-standby-bucket", "com.tencent.mm", "active")
 	run("dumpsys", "deviceidle", "whitelist", "+com.tencent.mm")
 
-	mode := getCfg("WAKE_MODE")
+	mode := forceMode
+	if mode == "" {
+		mode = getCfg("WAKE_MODE")
+	}
 	if mode == "" {
 		mode = "auto"
 	}
@@ -389,6 +395,8 @@ func connectOnce(ctx context.Context) error {
 			switch event {
 			case "wake":
 				go wake()
+			case "call":
+				go wakeMode("activity")
 			case "login_expired", "login_restored":
 				go notifyLogin(event, data)
 			}

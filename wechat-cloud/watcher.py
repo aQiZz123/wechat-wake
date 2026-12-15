@@ -99,6 +99,7 @@ def push_events(events: list[Event], dry_run: bool = False) -> None:
         if acct_name and os.environ.get("ACCOUNT_PREFIX_TITLE", "1") != "0":
             relay_title = f"[{acct_name}] {relay_title}"
         payload = {
+            "type": "call" if any(is_call_event(e) for e in events) else "wake",
             "source": "wechat-atspi",
             "account": {"id": acct_id, "name": acct_name},
             "account_id": acct_id,
@@ -129,6 +130,13 @@ def push_events(events: list[Event], dry_run: bool = False) -> None:
             print(f"[wxpusher] HTTP {status} {resp}", flush=True)
         except Exception as exc:
             print(f"[wxpusher] 推送失败: {exc}", file=sys.stderr, flush=True)
+
+
+CALL_KEYWORDS = ("语音通话", "视频通话", "邀请你进行", "正在呼叫", "Voice Call", "Video Call")
+
+
+def is_call_event(e) -> bool:
+    return any(k in (e.preview or "") for k in CALL_KEYWORDS)
 
 
 class LoginMonitor:
@@ -218,10 +226,10 @@ def db_signature(patterns: list[str]) -> tuple:
 def main() -> int:
     ap = argparse.ArgumentParser(description="微信 AT-SPI 会话监听")
     ap.add_argument("--app", default=r"wechat|微信")
-    ap.add_argument("--interval", type=float, default=5.0,
-                    help="轮询间隔秒（默认 5）")
-    ap.add_argument("--quiet", type=float, default=3.0,
-                    help="防抖静默秒（默认 3）")
+    ap.add_argument("--interval", type=float, default=2.0,
+                    help="轮询间隔秒（默认 2）")
+    ap.add_argument("--quiet", type=float, default=1.0,
+                    help="防抖静默秒（默认 1）")
     ap.add_argument("--db-glob", action="append", default=[],
                     help="消息库文件 glob，mtime 变化时立即抓取；可重复")
     ap.add_argument("--dry-run", action="store_true",
@@ -308,7 +316,11 @@ def main() -> int:
             _aid, _aname = account_info()
             print(f"检测到变化[{_aname or _aid or 'default'}]:",
                   [e.describe() for e in events], flush=True)
-            debouncer.add(events, time.monotonic())
+            if any(is_call_event(e) for e in events):
+                # 来电等不起防抖，立即推送，手机端走 activity 强唤醒
+                push_events(events, dry_run=args.dry_run)
+            else:
+                debouncer.add(events, time.monotonic())
 
 
 if __name__ == "__main__":
