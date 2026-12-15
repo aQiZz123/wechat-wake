@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>微信唤醒设置</title>
+<style>
+:root{--bg:#f4f6f8;--card:#fff;--text:#1c2733;--muted:#6b7a89;--border:#ccd4dc;--accent:#07c160}
+@media (prefers-color-scheme:dark){
+:root{--bg:#12181f;--card:#1c242e;--text:#e8eef4;--muted:#93a3b3;--border:#35424f}}
+*{box-sizing:border-box}
+body{font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+margin:0;background:var(--bg);color:var(--text);padding:16px}
+.card{background:var(--card);border-radius:14px;padding:18px;max-width:560px;margin:0 auto}
+h1{font-size:19px;margin:0 0 4px}
+label{display:block;margin:16px 0 6px;font-size:14px}
+input,select{width:100%;padding:12px;border:1px solid var(--border);border-radius:9px;
+font-size:15px;background:var(--card);color:var(--text)}
+button{width:100%;margin-top:14px;background:var(--accent);color:#fff;border:0;
+border-radius:9px;padding:13px;font-size:16px;cursor:pointer}
+button.ghost{background:transparent;color:var(--text);border:1px solid var(--border)}
+.muted{color:var(--muted);font-size:13px;line-height:1.6}
+.status{padding:10px 12px;border-radius:9px;background:var(--bg);margin:12px 0;font-size:14px}
+.err{color:#e5484d}
+</style>
+</head>
+<body>
+<div class="card">
+<h1>微信唤醒设置</h1>
+<p class="muted">填你自己服务器的地址和令牌（部署服务器时打印，或在服务器 Web 后台查看）。保存后守护进程自动重连，无需重启手机。</p>
+<div class="status" id="status">正在读取状态…</div>
+<div id="noBridge" class="status err" style="display:none">
+未检测到 KernelSU 环境：请在 KernelSU 管理器里打开本模块的设置页。
+Magisk 用户可用手机浏览器打开 http://127.0.0.1:18790 配置。
+</div>
+<label for="serverUrl">服务器地址 SERVER_URL</label>
+<input id="serverUrl" placeholder="http://1.2.3.4:18787" autocomplete="off" autocapitalize="off">
+<label for="token">令牌 TOKEN</label>
+<input id="token" placeholder="部署时生成的随机令牌" autocomplete="off" autocapitalize="off">
+<label for="wakeMode">唤醒方式 WAKE_MODE</label>
+<select id="wakeMode">
+<option value="auto">auto（推荐）</option>
+<option value="broadcast">broadcast（静默广播）</option>
+<option value="activity">activity（拉起界面）</option>
+</select>
+<p class="err" id="err"></p>
+<button id="saveBtn">保存并自动重连</button>
+<button id="testBtn" class="ghost">测试唤醒微信</button>
+<button id="refreshBtn" class="ghost">刷新连接状态</button>
+<p class="muted">配置保存在 /data/adb/wechat-wake/config.env，更新模块不会被覆盖。</p>
+</div>
+<script>
+"use strict";
+const CONFIG_PATH = "/data/adb/wechat-wake/config.env";
+const FALLBACK_PATH = "/data/adb/modules/wechat-wake-on-push/config.env";
+
+// ---- 纯函数（可单测）----
+function validateConfig(serverUrl, token, wakeMode) {
+  serverUrl = String(serverUrl || "").trim().replace(/\/+$/, "");
+  token = String(token || "").trim();
+  if (!/^https?:\/\/[A-Za-z0-9.\-_:[\]]+(:\d{1,5})?(\/[A-Za-z0-9\-._~\/]*)?$/.test(serverUrl))
+    return {ok:false, error:"服务器地址格式不对，应如 http://1.2.3.4:18787"};
+  if (!/^[A-Za-z0-9_\-]{8,128}$/.test(token))
+    return {ok:false, error:"令牌格式不对（8-128 位字母/数字/-/_）"};
+  if (["auto","broadcast","activity"].indexOf(wakeMode) < 0) wakeMode = "auto";
+  return {ok:true, serverUrl:serverUrl, token:token, wakeMode:wakeMode};
+}
+function buildConfigText(c) {
+  return "# 微信唤醒守护进程配置（KSU 设置页生成，改后自动热加载）\n" +
+    "SERVER_URL=" + c.serverUrl + "\n" +
+    "TOKEN=" + c.token + "\n" +
+    "WAKE_MODE=" + c.wakeMode + "\n" +
+    "HOME_AFTER=1\nCOOLDOWN=20\nLOG_FILE=/data/local/tmp/wechat-wake.log\n";
+}
+function parseConfigText(text) {
+  const out = {};
+  String(text || "").split("\n").forEach(function(line){
+    line = line.trim();
+    if (!line || line[0] === "#") return;
+    const i = line.indexOf("=");
+    if (i > 0) out[line.slice(0,i).trim()] = line.slice(i+1).trim().replace(/^"|"$/g,"");
+  });
+  return out;
+}
+function buildSaveCommand(configText) {
+  // base64 传输避免 shell 注入；内容已校验为纯 ASCII
+  const b64 = btoa(unescape(encodeURIComponent(configText)));
+  return "mkdir -p /data/adb/wechat-wake && printf '%s' '" + b64 +
+    "' | base64 -d > " + CONFIG_PATH + ".tmp && chmod 600 " + CONFIG_PATH +
+    ".tmp && mv " + CONFIG_PATH + ".tmp " + CONFIG_PATH + " && echo SAVED";
+}
+// ---- KSU 桥 ----
+let cbSeq = 0;
+function ksuExec(command) {
+  return new Promise(function(resolve, reject){
+    if (!window.ksu || typeof window.ksu.exec !== "function") {
+      reject(new Error("no ksu bridge")); return;
+    }
+    const name = "ww_cb_" + (++cbSeq) + "_" + Date.now();
+    window[name] = function(errno, stdout, stderr){
+      delete window[name];
+      resolve({errno:errno, stdout:stdout||"", stderr:stderr||""});
+    };
+    try { window.ksu.exec(command, "{}", name); }
+    catch (e) { delete window[name]; reject(e); }
+  });
+}
+function toast(msg){
+  if (window.ksu && typeof window.ksu.toast === "function") window.ksu.toast(msg);
+}
+const $ = id => document.getElementById(id);
+
+async function loadConfig() {
+  if (!window.ksu) { $("noBridge").style.display = "block"; return; }
+  let r = await ksuExec("cat " + CONFIG_PATH + " 2>/dev/null");
+  if (!r.stdout.trim())
+    r = await ksuExec("cat " + FALLBACK_PATH + " 2>/dev/null");
+  const cfg = parseConfigText(r.stdout);
+  if (cfg.SERVER_URL && cfg.SERVER_URL.indexOf("__") < 0) $("serverUrl").value = cfg.SERVER_URL;
+  if (cfg.TOKEN && cfg.TOKEN.indexOf("__") < 0) $("token").value = cfg.TOKEN;
+  if (cfg.WAKE_MODE) $("wakeMode").value = cfg.WAKE_MODE;
+}
+async function refreshStatus() {
+  if (!window.ksu) { $("status").textContent = "未在 KernelSU 管理器中打开"; return; }
+  try {
+    const r = await ksuExec("curl -s -m 3 http://127.0.0.1:18790/api/status 2>/dev/null || toybox wget -qO- http://127.0.0.1:18790/api/status 2>/dev/null");
+    const d = JSON.parse(r.stdout);
+    $("status").textContent = !d.configured ? "状态：未配置，填好下面保存即可"
+      : d.connected ? "状态：已连接服务器 ✅" + (d.last_wake ? "（最近唤醒 " + d.last_wake + "）" : "")
+      : "状态：已配置但未连接（检查服务器地址/令牌/安全组端口）";
+  } catch (e) {
+    $("status").textContent = "状态：守护进程未响应（刚刷入需重启手机，或看日志 /data/local/tmp/wechat-wake.log）";
+  }
+}
+async function save() {
+  $("err").textContent = "";
+  const v = validateConfig($("serverUrl").value, $("token").value, $("wakeMode").value);
+  if (!v.ok) { $("err").textContent = v.error; return; }
+  try {
+    const r = await ksuExec(buildSaveCommand(buildConfigText(v)));
+    if (r.errno === 0 && r.stdout.indexOf("SAVED") >= 0) {
+      toast("已保存，正在自动重连");
+      $("status").textContent = "已保存，守护进程自动重连中…";
+      setTimeout(refreshStatus, 3000);
+    } else {
+      $("err").textContent = "保存失败：" + (r.stderr || r.errno);
+    }
+  } catch (e) { $("err").textContent = "保存失败：" + e.message; }
+}
+async function testWake() {
+  try {
+    await ksuExec("am broadcast -n com.tencent.mm/.booter.NotifyReceiver; " +
+      "am startservice -n com.tencent.mm/.booter.CoreService; echo OK");
+    toast("已发送测试唤醒");
+  } catch (e) { $("err").textContent = "测试失败：" + e.message; }
+}
+document.addEventListener("DOMContentLoaded", function(){
+  $("saveBtn").addEventListener("click", save);
+  $("testBtn").addEventListener("click", testWake);
+  $("refreshBtn").addEventListener("click", refreshStatus);
+  loadConfig().then(refreshStatus);
+});
+</script>
+</body>
+</html>

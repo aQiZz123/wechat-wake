@@ -1,0 +1,355 @@
+"""Shared logic for the WeChat AT-SPI prototype.
+
+Pure-Python tree model + extraction/diff/verdict logic, deliberately kept
+free of any pyatspi import so it can be unit-tested with mock trees on any
+machine. probe.py / watcher.py convert live AT-SPI accessibles into Node
+objects and then use the functions here.
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass, field
+
+# Roles that typically wrap one row of a session/contact list in Qt/GTK apps.
+ENTRY_ROLES = {
+    "list item", "list-item", "table cell", "table row", "row",
+    "tree item", "tree-item",
+}
+# Roles whose accessible name / text content is user-visible text.
+TEXT_ROLES = {
+    "label", "static", "text", "entry", "heading", "paragraph",
+    "push button", "button", "link", "check box", "radio button",
+    "list item", "list-item", "table cell", "cell",
+}
+
+_TIME_RE = re.compile(
+    r"^(\d{1,2}:\d{2}|昨天|前天|星期[一二三四五六日天]|\d{1,2}月\d{1,2}日"
+    r"|\d{4}[-/]\d{1,2}[-/]\d{1,2}|刚刚|\d+分钟前"
+    r"|Yesterday( \d{1,2}:\d{2})?|Monday|Tuesday|Wednesday|Thursday"
+    r"|Friday|Saturday|Sunday)$"
+)
+# Real Linux WeChat packs unread as "[2]" in the row's accessible name.
+_UNREAD_RE = re.compile(r"^(\d{1,3}\+?|99\+|\[\d{1,3}\+?\])$")
+# UI chrome that is not a message preview; filtered out of entry extraction.
+_CHROME_TEXTS = {
+    "微信", "通讯录", "发现", "我", "搜索", "发送", "文件传输助手",
+    "WeChat", "wechat", "最小化", "最大化", "关闭", "设置",
+    "Mute Notifications", "消息免打扰",
+}
+
+
+@dataclass
+class Node:
+    role: str = ""
+    name: str = ""
+    text: str = ""
+    states: list = field(default_factory=list)
+    extents: dict | None = None  # {x, y, width, height}
+    children: list = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {
+            "role": self.role,
+            "name": self.name,
+            "text": self.text,
+            "states": list(self.states),
+            "extents": self.extents,
+            "children": [c.to_dict() for c in self.children],
+        }
+
+    @staticmethod
+    def from_dict(d: dict) -> "Node":
+        return Node(
+            role=d.get("role", ""), name=d.get("name", ""),
+            text=d.get("text", ""), states=list(d.get("states", [])),
+            extents=d.get("extents"),
+            children=[Node.from_dict(c) for c in d.get("children", [])],
+        )
+
+
+def walk(node: Node, depth: int = 0):
+    yield node, depth
+    for child in node.children:
+        yield from walk(child, depth + 1)
+
+
+def node_text(node: Node) -> str:
+    """Best user-visible text of a single node (name wins over text iface)."""
+    for value in (node.name, node.text):
+        v = (value or "").strip()
+        if v:
+            return v
+    return ""
+
+
+def collect_texts(root: Node) -> list[str]:
+    """All distinct-order visible texts in the tree."""
+    out, seen = [], set()
+    for node, _ in walk(root):
+        t = node_text(node)
+        if t and t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
+
+
+def redact_text(s: str) -> str:
+    """Mask content but keep length + a short hash so diffs stay visible."""
+    if not s:
+        return s
+    digest = hashlib.sha256(s.encode("utf-8")).hexdigest()[:6]
+    return f"<len={len(s)} #{digest}>"
+
+
+def redact_node(node: Node) -> Node:
+    return Node(
+        role=node.role,
+        name=redact_text(node.name) if node.name else "",
+        text=redact_text(node.text) if node.text else "",
+        states=list(node.states), extents=node.extents,
+        children=[redact_node(c) for c in node.children],
+    )
+
+
+# --------------------------------------------------------------------------
+# Session-entry extraction
+# --------------------------------------------------------------------------
+
+@dataclass
+class Entry:
+    sender: str
+    preview: str
+    unread: str = ""
+    time: str = ""
+    raw: tuple = ()
+
+    def key(self) -> str:
+        return self.sender
+
+
+def _descendant_texts(node: Node, limit: int = 12) -> list[str]:
+    texts = []
+    for child, _ in walk(node):
+        if child is node:
+            continue
+        t = node_text(child)
+        if t and t not in texts:
+            texts.append(t)
+        if len(texts) >= limit:
+            break
+    return texts
+
+
+def _entry_from_texts(texts: list[str]) -> Entry | None:
+    """Interpret a row's texts as (sender, preview[, time][, unread])."""
+    cleaned = [line.strip() for t in texts if t
+               for line in str(t).splitlines() if line.strip()]
+    if len(cleaned) < 2:
+        return None
+    sender = cleaned[0]
+    if sender in _CHROME_TEXTS or _TIME_RE.match(sender) or _UNREAD_RE.match(sender):
+        return None
+    preview, unread, when = "", "", ""
+    for t in cleaned[1:]:
+        if t in _CHROME_TEXTS or t == sender:
+            continue
+        if _TIME_RE.match(t) and not when:
+            when = t
+        elif _UNREAD_RE.match(t) and not unread and len(t) <= 6:
+            unread = t.strip("[]")
+        elif not preview:
+            preview = t
+    if not preview and not unread:
+        return None
+    return Entry(sender=sender, preview=preview, unread=unread,
+                 time=when, raw=tuple(cleaned))
+
+
+def extract_entries(root: Node) -> list[Entry]:
+    """Find session-list-like rows in the tree.
+
+    Primary signal: list-item / table-cell / row nodes containing >=2
+    descendant texts. Fallback: any container whose own name looks like
+    "sender preview" is left to the verdict heuristic instead of guessing.
+    Duplicate senders keep the first (topmost = most recent) occurrence.
+    """
+    entries: list[Entry] = []
+    seen: set[str] = set()
+    for node, _ in walk(root):
+        if node.role.strip().lower() not in ENTRY_ROLES:
+            continue
+        texts = _descendant_texts(node)
+        if not texts and node_text(node):
+            # Real Linux WeChat 4.1.13: session rows are list items
+            # (~240x65) whose accessible name packs sender/preview/time
+            # separated by newlines, with no child text nodes.
+            own = node_text(node)
+            parts = [p.strip() for p in own.splitlines() if p.strip()]
+            entry = _entry_from_texts(parts) if len(parts) >= 2 else None
+            if entry is None:
+                e = node.extents or {}
+                if e.get("width", 0) >= 150 and 40 <= e.get("height", 0) <= 100:
+                    # Single-line row (sender only, or sender + preview
+                    # space-joined): keep whole text as preview-bearing
+                    # entry keyed by first token so diffs still fire.
+                    sender = parts[0].split(" ", 1)[0] if parts else ""
+                    if sender and sender not in _CHROME_TEXTS:
+                        entry = Entry(sender=sender, preview=own,
+                                      raw=(own,))
+            if entry and entry.sender not in seen:
+                seen.add(entry.sender)
+                entries.append(entry)
+            continue
+        entry = _entry_from_texts(texts)
+        if entry and entry.sender not in seen:
+            seen.add(entry.sender)
+            entries.append(entry)
+    return entries
+
+
+# --------------------------------------------------------------------------
+# Verdict: does this tree look like it exposes the session list?
+# --------------------------------------------------------------------------
+
+def verdict(root: Node) -> dict:
+    nodes = list(walk(root))
+    texts = collect_texts(root)
+    entries = extract_entries(root)
+    time_like = [t for t in texts if _TIME_RE.match(t)]
+    unread_like = [t for t in texts if _UNREAD_RE.match(t) and len(t) <= 4]
+    long_texts = [t for t in texts if len(t) >= 6]
+
+    score = 0
+    reasons = []
+    if len(nodes) >= 50:
+        score += 1
+        reasons.append(f"节点数 {len(nodes)}，树不浅")
+    if len(texts) >= 20:
+        score += 1
+        reasons.append(f"可见文本 {len(texts)} 条")
+    if entries:
+        score += 2
+        reasons.append(f"识别出 {len(entries)} 条疑似会话行（发送者+预览）")
+    if time_like:
+        score += 1
+        reasons.append(f"含 {len(time_like)} 个时间样式文本（如会话时间）")
+    if unread_like:
+        score += 1
+        reasons.append(f"含 {len(unread_like)} 个未读数样式文本")
+    if long_texts:
+        score += 1
+        reasons.append(f"含 {len(long_texts)} 条较长文本（可能是消息预览）")
+
+    if not texts:
+        level = "empty"
+        summary = "无障碍树里没有任何文本：微信没有暴露界面内容，此路不通，需走 OCR 兜底。"
+    elif score >= 4 and entries:
+        level = "promising"
+        summary = "很有希望：树里有疑似会话行，可用 watcher 做差分推送。"
+    elif score >= 3:
+        level = "partial"
+        summary = "部分暴露：有文本但会话行结构不明确，需人工看 dump 调整提取规则。"
+    else:
+        level = "shallow"
+        summary = "树很浅/文本很少：大概率只暴露了窗口框架，接近不可用，建议准备 OCR 兜底。"
+
+    return {
+        "level": level, "score": score, "summary": summary,
+        "node_count": len(nodes), "text_count": len(texts),
+        "entry_count": len(entries),
+        "time_like_count": len(time_like),
+        "unread_like_count": len(unread_like),
+        "reasons": reasons,
+        "sample_entries": [
+            {"sender": e.sender, "preview": e.preview,
+             "unread": e.unread, "time": e.time} for e in entries[:10]
+        ],
+    }
+
+
+# --------------------------------------------------------------------------
+# Diffing snapshots -> new-message events
+# --------------------------------------------------------------------------
+
+@dataclass
+class Event:
+    sender: str
+    preview: str
+    unread: str = ""
+    kind: str = "changed"  # "new" | "changed"
+
+    def describe(self) -> str:
+        badge = f"（未读 {self.unread}）" if self.unread else ""
+        return f"{self.sender}{badge}：{self.preview}"
+
+
+def diff_entries(old: list[Entry], new: list[Entry]) -> list[Event]:
+    """Events for senders that are new or whose preview/unread changed.
+
+    Order changes alone (session bumped to top with same preview) do not
+    fire, which suppresses most UI noise. A pure time-text change also
+    does not fire.
+    """
+    old_map = {e.sender: e for e in old}
+    events = []
+    for e in new:
+        prev = old_map.get(e.sender)
+        if prev is None:
+            events.append(Event(e.sender, e.preview, e.unread, "new"))
+        elif prev.preview != e.preview or (
+            e.unread and prev.unread != e.unread
+        ):
+            events.append(Event(e.sender, e.preview, e.unread, "changed"))
+    return events
+
+
+def diff_texts(old: list[str], new: list[str]) -> list[str]:
+    """Fallback when no entries extract: newly appeared texts.
+
+    Filters clock/unread-only noise. Used only as a weak signal.
+    """
+    old_set = set(old)
+    out = []
+    for t in new:
+        if t in old_set or t in _CHROME_TEXTS:
+            continue
+        if _TIME_RE.match(t) or _UNREAD_RE.match(t):
+            continue
+        out.append(t)
+    return out
+
+
+class Debouncer:
+    """Coalesce bursts: emit pending events after `quiet` seconds of calm,
+    at most `max_wait` after the first pending event. Pure logic, clock
+    injected for tests."""
+
+    def __init__(self, quiet: float = 3.0, max_wait: float = 15.0):
+        self.quiet = quiet
+        self.max_wait = max_wait
+        self._pending: dict[str, Event] = {}
+        self._first_at: float | None = None
+        self._last_at: float | None = None
+
+    def add(self, events: list[Event], now: float) -> None:
+        if not events:
+            return
+        if self._first_at is None:
+            self._first_at = now
+        self._last_at = now
+        for e in events:  # latest per sender wins
+            self._pending[e.sender] = e
+
+    def ready(self, now: float) -> bool:
+        if not self._pending:
+            return False
+        last = self._last_at if self._last_at is not None else now
+        first = self._first_at if self._first_at is not None else now
+        return now - last >= self.quiet or now - first >= self.max_wait
+
+    def flush(self) -> list[Event]:
+        out = list(self._pending.values())
+        self._pending.clear()
+        self._first_at = self._last_at = None
+        return out

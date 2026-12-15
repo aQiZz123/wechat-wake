@@ -1,0 +1,24 @@
+# 由 wechat-wake 后台/install.sh 按 accounts.json 生成，勿手改
+# 一个微信账号一个容器；网页桌面只绑 127.0.0.1，绝不暴露公网
+# 这是单账号示例；多账号时每账号多一个 wechat-<id> 服务
+# （容器 wechat-cloud-<id>、数据 accounts/<id>/config、端口递增）。
+services:
+  wechat-1:
+    build: .
+    image: wechat-cloud:latest
+    container_name: wechat-cloud
+    restart: unless-stopped
+    mem_limit: 1100m
+    memswap_limit: 2200m
+    cpus: 1.5
+    ports:
+      - "127.0.0.1:18788:6080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./config:/home/wechat
+      - ./cache:/opt/wechat-cache
+      - ./relay.env:/run/secrets/relay.env:ro
+    environment:
+      TZ: Asia/Shanghai
+      ACCOUNT_ID: "1"

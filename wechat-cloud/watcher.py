@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Watcher: poll WeChat's AT-SPI tree, diff session entries, push new
+messages to a relay URL and/or WxPusher.
+
+Secrets come from environment variables only:
+    RELAY_URL          e.g. http://127.0.0.1:8787/api/relay/wechat
+    RELAY_TOKEN        optional, sent as X-Relay-Token header
+    ACCOUNT_ID         multi-account: this container's account id
+    ACCOUNT_NAME       multi-account: display name, prefixed to the event
+                       title (set ACCOUNT_PREFIX_TITLE=0 to disable);
+                       re-read from /run/secrets/relay.env on each push
+                       so renames in the web admin take effect live
+    WXPUSHER_SPT       WxPusher simple-push token (SPT_...)
+    WXPUSHER_CLICK_URL default weixin://  (tap notification -> open WeChat)
+With neither RELAY_URL nor WXPUSHER_SPT set it runs in dry-run print mode.
+
+Optional trigger: --db-glob '/home/wechat/**/message_*.db' stats those files
+(read-only stat, never opens/decrypts them); an mtime/size change forces an
+immediate snapshot instead of waiting for the next poll.
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import sys
+import time
+import urllib.request
+
+from atspi_common import Debouncer, Event, collect_texts, diff_entries, diff_texts, extract_entries
+from atspi_live import AtspiUnavailable, snapshot
+
+WXPUSHER_URL = "https://wxpusher.zjiecode.com/api/send/message/simple-push"
+RELAY_ENV_FILE = "/run/secrets/relay.env"
+
+
+def account_info() -> tuple[str, str]:
+    """(account_id, account_name); name re-read from relay.env so a
+    rename in the web admin applies without restarting the container."""
+    acct_id = os.environ.get("ACCOUNT_ID", "").strip()
+    name = os.environ.get("ACCOUNT_NAME", "").strip()
+    try:
+        with open(RELAY_ENV_FILE, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("ACCOUNT_NAME="):
+                    v = line.split("=", 1)[1].strip().strip("'\"")
+                    if v:
+                        name = v
+                elif line.startswith("ACCOUNT_ID=") and not acct_id:
+                    acct_id = line.split("=", 1)[1].strip().strip("'\"")
+    except OSError:
+        pass
+    return acct_id, name
+
+
+def post_json(url: str, payload: dict, headers: dict | None = None,
+              timeout: float = 10.0) -> tuple[int, str]:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json", **(headers or {})},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.status, resp.read().decode("utf-8", "replace")[:500]
+
+
+def push_events(events: list[Event], dry_run: bool = False) -> None:
+    title = "微信新消息" if len(events) == 1 else f"微信 {len(events)} 条新消息"
+    body = "\n".join(e.describe() for e in events)
+    relay_url = os.environ.get("RELAY_URL", "").strip()
+    spt = os.environ.get("WXPUSHER_SPT", "").strip()
+
+    if dry_run or (not relay_url and not spt):
+        print(f"[dry-run] {title}\n{body}", flush=True)
+        return
+    if relay_url:
+        headers = {}
+        token = os.environ.get("RELAY_TOKEN", "").strip()
+        if token:
+            headers["X-Relay-Token"] = token
+        # Existing wechat-relay expects {title, text} (text truncated to
+        # 128 chars server-side); keep content/events for richer relays.
+        # WxPusher极简推送的通知栏只显示 summary（中转拼成
+        # "微信 · {title}"），正文要进 App 才看得到。所以把发送者
+        # 和预览直接放进 title，锁屏通知一眼能看清。
+        if len(events) == 1:
+            e = events[0]
+            relay_title = f"{e.sender}：{e.preview}" if e.preview else e.sender
+        else:
+            relay_title = "；".join(
+                f"{e.sender}：{e.preview}" if e.preview else e.sender
+                for e in events)
+        acct_id, acct_name = account_info()
+        if acct_name and os.environ.get("ACCOUNT_PREFIX_TITLE", "1") != "0":
+            relay_title = f"[{acct_name}] {relay_title}"
+        payload = {
+            "source": "wechat-atspi",
+            "account": {"id": acct_id, "name": acct_name},
+            "account_id": acct_id,
+            "account_name": acct_name,
+            "title": relay_title[:90],
+            "text": body[:128],
+            "content": body,
+            "events": [
+                {"sender": e.sender, "preview": e.preview,
+                 "unread": e.unread, "kind": e.kind} for e in events
+            ],
+        }
+        try:
+            status, resp = post_json(relay_url, payload, headers)
+            print(f"[relay] HTTP {status} {resp}", flush=True)
+        except Exception as exc:  # keep watching; next event retries naturally
+            print(f"[relay] 推送失败: {exc}", file=sys.stderr, flush=True)
+    if spt:
+        payload = {
+            "content": body,
+            "summary": f"{title}：{events[0].sender}",
+            "contentType": 1,
+            "spt": spt,
+            "url": os.environ.get("WXPUSHER_CLICK_URL", "weixin://"),
+        }
+        try:
+            status, resp = post_json(WXPUSHER_URL, payload)
+            print(f"[wxpusher] HTTP {status} {resp}", flush=True)
+        except Exception as exc:
+            print(f"[wxpusher] 推送失败: {exc}", file=sys.stderr, flush=True)
+
+
+def db_signature(patterns: list[str]) -> tuple:
+    sig = []
+    for pattern in patterns:
+        for path in sorted(glob.glob(pattern, recursive=True)):
+            try:
+                st = os.stat(path)  # stat only; never read/decrypt the DB
+                sig.append((path, st.st_mtime_ns, st.st_size))
+            except OSError:
+                continue
+    return tuple(sig)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="微信 AT-SPI 会话监听")
+    ap.add_argument("--app", default=r"wechat|微信")
+    ap.add_argument("--interval", type=float, default=5.0,
+                    help="轮询间隔秒（默认 5）")
+    ap.add_argument("--quiet", type=float, default=3.0,
+                    help="防抖静默秒（默认 3）")
+    ap.add_argument("--db-glob", action="append", default=[],
+                    help="消息库文件 glob，mtime 变化时立即抓取；可重复")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="只打印不推送")
+    ap.add_argument("--once", action="store_true",
+                    help="只抓一次快照并打印识别到的会话行后退出")
+    args = ap.parse_args()
+
+    try:
+        root, app_names = snapshot(args.app)
+    except AtspiUnavailable as exc:
+        print("错误:", exc, file=sys.stderr)
+        return 2
+    if root is None:
+        print(f"没找到微信应用（总线上只有 {app_names}）。"
+              "请先跑 probe.py 按提示排查。", file=sys.stderr)
+        return 3
+
+    prev_entries = extract_entries(root)
+    prev_texts = collect_texts(root)
+    _aid, _aname = account_info()
+    print(f"基线[{_aname or _aid or 'default'}]：识别到 "
+          f"{len(prev_entries)} 条会话行，{len(prev_texts)} 条文本。",
+          flush=True)
+    for e in prev_entries[:20]:
+        print(f"  {e.sender} | {e.preview} | 未读={e.unread} 时间={e.time}",
+              flush=True)
+    if args.once:
+        return 0
+    if not prev_entries:
+        print("警告：没识别出会话行，将退化为“新文本出现”弱信号模式。"
+              "建议先看 probe.py 的判定。", flush=True)
+
+    debouncer = Debouncer(quiet=args.quiet)
+    last_db_sig = db_signature(args.db_glob)
+    last_poll = time.monotonic()
+    print("监听中…（Ctrl-C 退出）", flush=True)
+    while True:
+        time.sleep(0.5)
+        now = time.monotonic()
+        if debouncer.ready(now):
+            push_events(debouncer.flush(), dry_run=args.dry_run)
+
+        db_changed = False
+        if args.db_glob:
+            sig = db_signature(args.db_glob)
+            db_changed = sig != last_db_sig
+            last_db_sig = sig
+        # Poll on interval, or immediately when the message DB changed.
+        if not db_changed and now - last_poll < args.interval:
+            continue
+        last_poll = now
+        try:
+            root, _ = snapshot(args.app)
+        except AtspiUnavailable as exc:
+            print(f"抓取失败: {exc}", file=sys.stderr, flush=True)
+            continue
+        if root is None:
+            print("微信应用从无障碍总线消失（可能重启中），等待…", flush=True)
+            continue
+        entries = extract_entries(root)
+        if entries or prev_entries:
+            events = diff_entries(prev_entries, entries)
+            prev_entries = entries
+        else:
+            texts = collect_texts(root)
+            new_texts = diff_texts(prev_texts, texts)
+            prev_texts = texts
+            events = [Event(sender="微信", preview=t, kind="new")
+                      for t in new_texts[:3]]
+        if events:
+            _aid, _aname = account_info()
+            print(f"检测到变化[{_aname or _aid or 'default'}]:",
+                  [e.describe() for e in events], flush=True)
+            debouncer.add(events, time.monotonic())
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print("\n已退出。")

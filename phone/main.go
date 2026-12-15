@@ -1,0 +1,509 @@
+// wake-client: 手机端守护进程（Magisk 模块内，root 运行）。
+// 与服务器 wake-server 保持 SSE 长连接，收到 wake 事件后唤醒微信。
+//
+// 配置（热加载，改完自动重连，无需重启手机）：
+//   优先 /data/adb/wechat-wake/config.env（模块目录外，更新模块不覆盖）
+//   其次 模块目录 config.env（install.sh 预填版放这里）
+// 设置方式：
+//   1. 手机浏览器打开 http://127.0.0.1:18790 填服务器地址+令牌保存
+//   2. 直接编辑 /data/adb/wechat-wake/config.env
+//   3. Magisk App 里点本模块的「执行」按钮看当前配置与指引 (action.sh)
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"html"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+const defaultPrimaryConfig = "/data/adb/wechat-wake/config.env"
+
+var (
+	mu           sync.Mutex
+	cfg          = map[string]string{}
+	primaryPath  string // /data/adb/wechat-wake/config.env（可写、持久）
+	fallbackPath string // 模块目录 config.env（预填版）
+	activePath   string
+	connected    bool
+	lastEvent    string
+	cancelConn   context.CancelFunc
+)
+
+func parseConfigFile(path string) (map[string]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if ok {
+			out[strings.TrimSpace(k)] = strings.Trim(strings.TrimSpace(v), `"`)
+		}
+	}
+	return out, nil
+}
+
+// loadConfig 按优先级加载：primary 存在用 primary，否则 fallback。
+// 返回是否配置可用（SERVER_URL/TOKEN 已填且非占位符）。
+func loadConfig() bool {
+	chosen := ""
+	parsed := map[string]string{}
+	if p, err := parseConfigFile(primaryPath); err == nil {
+		parsed, chosen = p, primaryPath
+	} else if fallbackPath != "" {
+		if p, err := parseConfigFile(fallbackPath); err == nil {
+			parsed, chosen = p, fallbackPath
+		}
+	}
+	// 环境变量可覆盖（便于测试）
+	for _, k := range []string{"SERVER_URL", "TOKEN", "WAKE_MODE", "WAKE_CMD", "COOLDOWN", "LOG_FILE"} {
+		if v := os.Getenv(k); v != "" {
+			parsed[k] = v
+		}
+	}
+	mu.Lock()
+	cfg = parsed
+	activePath = chosen
+	mu.Unlock()
+	return configured()
+}
+
+func getCfg(k string) string {
+	mu.Lock()
+	defer mu.Unlock()
+	return cfg[k]
+}
+
+func configured() bool {
+	u, t := getCfg("SERVER_URL"), getCfg("TOKEN")
+	if u == "" || t == "" {
+		return false
+	}
+	if strings.Contains(u, "__") || strings.Contains(t, "__") {
+		return false // 占位符 = 通用模块未配置
+	}
+	parsed, err := url.Parse(u)
+	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host != ""
+}
+
+func fileStamp(path string) string {
+	st, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%d-%d", st.ModTime().UnixNano(), st.Size())
+}
+
+// watchConfig 轮询配置文件 mtime，变更后热加载并断开旧连接重连。
+func watchConfig() {
+	stamps := map[string]string{
+		primaryPath:  fileStamp(primaryPath),
+		fallbackPath: fileStamp(fallbackPath),
+	}
+	for {
+		time.Sleep(2 * time.Second)
+		changed := false
+		for _, p := range []string{primaryPath, fallbackPath} {
+			if p == "" {
+				continue
+			}
+			if s := fileStamp(p); s != stamps[p] {
+				stamps[p] = s
+				changed = true
+			}
+		}
+		if !changed {
+			continue
+		}
+		oldURL, oldToken := getCfg("SERVER_URL"), getCfg("TOKEN")
+		ok := loadConfig()
+		logf("config reloaded from %s (configured=%v)", activePath, ok)
+		if getCfg("SERVER_URL") != oldURL || getCfg("TOKEN") != oldToken {
+			mu.Lock()
+			cancel := cancelConn
+			mu.Unlock()
+			if cancel != nil {
+				cancel() // 断开旧长连接，主循环立即用新配置重连
+			}
+		}
+	}
+}
+
+func logf(format string, args ...interface{}) {
+	line := fmt.Sprintf("[%s] %s\n", time.Now().Format("2006-01-02 15:04:05"),
+		fmt.Sprintf(format, args...))
+	fmt.Print(line)
+	lf := getCfg("LOG_FILE")
+	if lf == "" {
+		lf = os.Getenv("LOG_FILE")
+	}
+	if lf != "" {
+		if f, err := os.OpenFile(lf, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644); err == nil {
+			if st, err := f.Stat(); err == nil && st.Size() > 262144 {
+				f.Truncate(0)
+				f.Seek(0, 0)
+			}
+			f.WriteString(line)
+			f.Close()
+		}
+	}
+}
+
+func run(name string, args ...string) bool {
+	cmd := exec.Command(name, args...)
+	out, err := cmd.CombinedOutput()
+	logf("exec %s %s -> err=%v out=%s", name, strings.Join(args, " "),
+		err, strings.TrimSpace(string(out)))
+	return err == nil
+}
+
+func wechatRunning() bool {
+	return exec.Command("pidof", "com.tencent.mm").Run() == nil
+}
+
+var lastWake time.Time
+
+func wake() {
+	cooldown := 20 * time.Second
+	if v := getCfg("COOLDOWN"); v != "" {
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err == nil {
+			cooldown = time.Duration(n) * time.Second
+		}
+	}
+	if time.Since(lastWake) < cooldown {
+		logf("cooldown, skip wake")
+		return
+	}
+	lastWake = time.Now()
+	mu.Lock()
+	lastEvent = time.Now().Format("2006-01-02 15:04:05")
+	mu.Unlock()
+	logf("wake received")
+
+	if cmd := getCfg("WAKE_CMD"); cmd != "" { // 测试/自定义
+		run("sh", "-c", cmd)
+		return
+	}
+
+	run("am", "set-standby-bucket", "com.tencent.mm", "active")
+	run("dumpsys", "deviceidle", "whitelist", "+com.tencent.mm")
+
+	mode := getCfg("WAKE_MODE")
+	if mode == "" {
+		mode = "auto"
+	}
+	broadcastWake := func() bool {
+		run("am", "broadcast", "-n", "com.tencent.mm/.booter.NotifyReceiver")
+		run("am", "startservice", "-n", "com.tencent.mm/.booter.CoreService")
+		time.Sleep(2 * time.Second)
+		return wechatRunning()
+	}
+	activityWake := func() bool {
+		run("am", "start", "-n", "com.tencent.mm/.ui.LauncherUI")
+		time.Sleep(2 * time.Second)
+		if getCfg("HOME_AFTER") != "0" {
+			run("input", "keyevent", "HOME")
+		}
+		return wechatRunning()
+	}
+	switch mode {
+	case "broadcast":
+		logf("wake broadcast result=%v", broadcastWake())
+	case "activity":
+		logf("wake activity result=%v", activityWake())
+	default:
+		if broadcastWake() {
+			logf("wake ok (broadcast)")
+		} else {
+			logf("broadcast failed, fallback activity result=%v", activityWake())
+		}
+	}
+}
+
+func connectOnce(ctx context.Context) error {
+	url := strings.TrimRight(getCfg("SERVER_URL"), "/") + "/events"
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+getCfg("TOKEN"))
+	client := &http.Client{} // 长连接，无总超时；靠 ping 保活
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("server status %d (令牌不对或服务器未部署?)", resp.StatusCode)
+	}
+	mu.Lock()
+	connected = true
+	mu.Unlock()
+	defer func() {
+		mu.Lock()
+		connected = false
+		mu.Unlock()
+	}()
+	logf("connected to %s", url)
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 64*1024), 64*1024)
+	event := ""
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "event:") {
+			event = strings.TrimSpace(line[6:])
+		} else if line == "" {
+			if event == "wake" {
+				go wake()
+			}
+			event = ""
+		}
+	}
+	return sc.Err()
+}
+
+// ---------------- 本机配置页（只绑 127.0.0.1） ----------------
+
+var pageNonce string
+
+func makeNonce() string {
+	b := make([]byte, 16)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func maskToken(t string) string {
+	if len(t) <= 4 {
+		return "****"
+	}
+	return t[:2] + "****" + t[len(t)-2:]
+}
+
+func configPage(w http.ResponseWriter, r *http.Request) {
+	mu.Lock()
+	isConn, last, active := connected, lastEvent, activePath
+	mu.Unlock()
+	serverURL := getCfg("SERVER_URL")
+	if strings.Contains(serverURL, "__") {
+		serverURL = ""
+	}
+	mode := getCfg("WAKE_MODE")
+	if mode == "" {
+		mode = "auto"
+	}
+	status := "未连接"
+	if isConn {
+		status = "已连接服务器 ✅"
+	} else if !configured() {
+		status = "未配置：填好下面两项保存即可自动连接"
+	}
+	msg := r.URL.Query().Get("msg")
+	sel := func(v string) string {
+		if mode == v {
+			return " selected"
+		}
+		return ""
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	fmt.Fprintf(w, `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>微信唤醒配置</title><style>
+body{font-family:system-ui,sans-serif;margin:0;background:#f4f6f8;color:#1c2733}
+.wrap{max-width:520px;margin:0 auto;padding:20px}
+.card{background:#fff;border-radius:12px;padding:18px;box-shadow:0 1px 4px rgba(0,0,0,.08)}
+label{display:block;margin:14px 0 6px;font-size:14px}
+input,select{width:100%%;box-sizing:border-box;padding:11px;border:1px solid #ccd4dc;
+border-radius:8px;font-size:15px}
+button{width:100%%;margin-top:18px;background:#07c160;color:#fff;border:0;
+border-radius:8px;padding:12px;font-size:16px}
+.muted{color:#6b7a89;font-size:13px}.ok{color:#07c160}
+</style></head><body><div class="wrap"><div class="card">
+<h2>微信唤醒配置</h2>
+<p>状态：<b>%s</b></p>
+<p class="muted">当前配置文件：%s<br>最近唤醒：%s</p>
+%s
+<form method="POST" action="/save">
+<input type="hidden" name="nonce" value="%s">
+<label>服务器地址 SERVER_URL</label>
+<input name="server_url" value="%s" placeholder="http://1.2.3.4:18787" required>
+<label>令牌 TOKEN（留空表示不修改当前令牌）</label>
+<input name="token" value="" placeholder="当前：%s" autocomplete="off">
+<label>唤醒方式 WAKE_MODE</label>
+<select name="wake_mode">
+<option value="auto"%s>auto（推荐）</option>
+<option value="broadcast"%s>broadcast（静默）</option>
+<option value="activity"%s>activity（拉界面）</option>
+</select>
+<button type="submit">保存并自动重连</button>
+</form>
+<p class="muted">保存后写入 %s，守护进程自动热加载，无需重启手机。
+服务器地址和令牌在服务器部署完成时打印，也可在 Web 后台查看模块信息。</p>
+</div></div></body></html>`,
+		html.EscapeString(status), html.EscapeString(active),
+		html.EscapeString(last),
+		map[bool]string{true: `<p class="ok">` + html.EscapeString(msg) + `</p>`, false: ""}[msg != ""],
+		pageNonce, html.EscapeString(serverURL),
+		html.EscapeString(maskToken(getCfg("TOKEN"))),
+		sel("auto"), sel("broadcast"), sel("activity"),
+		html.EscapeString(primaryPath))
+}
+
+func saveConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", 405)
+		return
+	}
+	if err := r.ParseForm(); err != nil || r.FormValue("nonce") != pageNonce {
+		http.Error(w, "校验失败，请从配置页重新提交", 403)
+		return
+	}
+	serverURL := strings.TrimRight(strings.TrimSpace(r.FormValue("server_url")), "/")
+	token := strings.TrimSpace(r.FormValue("token"))
+	if token == "" {
+		token = getCfg("TOKEN") // 留空保留旧令牌
+	}
+	mode := r.FormValue("wake_mode")
+	if mode != "auto" && mode != "broadcast" && mode != "activity" {
+		mode = "auto"
+	}
+	parsed, err := url.Parse(serverURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		http.Redirect(w, r, "/?msg="+url.QueryEscape("服务器地址格式不对，应如 http://1.2.3.4:18787"), 303)
+		return
+	}
+	if len(token) < 8 || strings.Contains(token, "__") {
+		http.Redirect(w, r, "/?msg="+url.QueryEscape("令牌太短或未填写"), 303)
+		return
+	}
+	// 保留现有其他配置项
+	mu.Lock()
+	merged := map[string]string{}
+	for k, v := range cfg {
+		merged[k] = v
+	}
+	mu.Unlock()
+	merged["SERVER_URL"] = serverURL
+	merged["TOKEN"] = token
+	merged["WAKE_MODE"] = mode
+	if merged["HOME_AFTER"] == "" {
+		merged["HOME_AFTER"] = "1"
+	}
+	if merged["COOLDOWN"] == "" {
+		merged["COOLDOWN"] = "20"
+	}
+	if merged["LOG_FILE"] == "" {
+		merged["LOG_FILE"] = "/data/local/tmp/wechat-wake.log"
+	}
+	var b strings.Builder
+	b.WriteString("# 微信唤醒守护进程配置（配置页自动生成，改后自动热加载）\n")
+	for _, k := range []string{"SERVER_URL", "TOKEN", "WAKE_MODE", "HOME_AFTER", "COOLDOWN", "LOG_FILE"} {
+		fmt.Fprintf(&b, "%s=%s\n", k, merged[k])
+	}
+	if err := os.MkdirAll(filepath.Dir(primaryPath), 0700); err != nil {
+		http.Error(w, "创建配置目录失败: "+err.Error(), 500)
+		return
+	}
+	tmp := primaryPath + ".tmp"
+	if err := os.WriteFile(tmp, []byte(b.String()), 0600); err != nil {
+		http.Error(w, "写入配置失败: "+err.Error(), 500)
+		return
+	}
+	if err := os.Rename(tmp, primaryPath); err != nil {
+		http.Error(w, "保存配置失败: "+err.Error(), 500)
+		return
+	}
+	logf("config saved via local page -> %s", primaryPath)
+	http.Redirect(w, r, "/?msg="+url.QueryEscape("已保存，正在自动重连…刷新看状态"), 303)
+}
+
+func startConfigServer() {
+	port := os.Getenv("CONFIG_PORT")
+	if port == "" {
+		port = "18790"
+	}
+	bind := os.Getenv("CONFIG_BIND")
+	if bind == "" {
+		bind = "127.0.0.1" // 只绑本机，外部访问不到
+	}
+	pageNonce = makeNonce()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", configPage)
+	mux.HandleFunc("/save", saveConfig)
+	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		isConn, last, active := connected, lastEvent, activePath
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"configured":%v,"connected":%v,"server_url":%q,"config_path":%q,"last_wake":%q}`,
+			configured(), isConn, getCfg("SERVER_URL"), active, last)
+	})
+	logf("config page: http://%s:%s (仅本机)", bind, port)
+	if err := http.ListenAndServe(bind+":"+port, mux); err != nil {
+		logf("config page failed: %v", err)
+	}
+}
+
+func main() {
+	primaryPath = os.Getenv("CONFIG_PATH")
+	if primaryPath == "" {
+		primaryPath = defaultPrimaryConfig
+	}
+	if len(os.Args) > 1 {
+		fallbackPath = os.Args[1]
+	}
+	ok := loadConfig()
+	if ok {
+		logf("config loaded from %s, server=%s", activePath, getCfg("SERVER_URL"))
+	} else {
+		logf("尚未配置服务器地址/令牌。手机浏览器打开 http://127.0.0.1:18790 填写，"+
+			"或编辑 %s 后保存即可自动连接（无需重启）。", primaryPath)
+	}
+	go watchConfig()
+	go startConfigServer()
+
+	backoff := 2 * time.Second
+	hintAt := time.Time{}
+	for {
+		if !configured() {
+			if time.Since(hintAt) > 60*time.Second {
+				logf("等待配置中… 打开 http://127.0.0.1:18790 设置服务器地址和令牌")
+				hintAt = time.Now()
+			}
+			time.Sleep(2 * time.Second)
+			continue
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		mu.Lock()
+		cancelConn = cancel
+		mu.Unlock()
+		err := connectOnce(ctx)
+		cancel()
+		if ctx.Err() != nil && configured() {
+			logf("config changed, reconnecting to %s", getCfg("SERVER_URL"))
+			backoff = 2 * time.Second
+			continue
+		}
+		logf("connection lost: %v, reconnect in %v", err, backoff)
+		time.Sleep(backoff)
+		if backoff < 60*time.Second {
+			backoff *= 2
+		}
+	}
+}

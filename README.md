@@ -1,0 +1,233 @@
+# 微信唤醒（WeChat Wake）
+
+手机微信不在后台、被系统杀掉、甚至关掉自启动时，也能收到**微信原生通知**——不保活微信（不耗电）、不走任何第三方推送服务。
+
+## 原理
+
+Linux 版微信在容器里不发桌面通知，常规"拦截通知转发"走不通。本项目换一条路：
+
+```
+┌──────────────────────── 云服务器 ────────────────────────┐
+│  Linux 微信容器 (wechat-cloud)                            │
+│    官方 Linux 微信 + AT-SPI 无障碍接口                     │
+│    watcher 每 5 秒读会话列表，检测新消息 ──┐               │
+│                                            ▼               │
+│  wake-server 信号服务 (:18787) ◄── POST /wake             │
+└──────────────────────┬────────────────────────────────────┘
+                       │ SSE 长连接（令牌鉴权）
+┌──────────────────────▼────────────────────────────────────┐
+│  手机：Magisk root 守护进程 (wake-client)                  │
+│    收到信号 → 静默拉起微信 → 微信同步消息 → 弹原生通知      │
+└────────────────────────────────────────────────────────────┘
+```
+
+- **不保活微信**：平时微信该杀杀、该冻结冻结，有消息才唤醒，几乎不额外耗电（守护进程只有一条长连接+心跳）。
+- **原生通知**：头像、发送者、正文、点开直达聊天，和正常微信通知一模一样。
+- **不影响其他设备**：云上是 Linux 微信登录，与手机/平板/PC 登录互不挤占。
+- **不经第三方**：信号直连自己的服务器，没有 WxPusher/ntfy 等中间服务。
+- **不碰协议**：不解密数据库、不 Hook、不改微信客户端，只读无障碍界面文字。
+
+已实测：小米手机（已 root）关掉微信自启动、划掉后台后，真实消息可在数秒内唤醒微信弹原生通知；1.7GB 内存的上海云服务器上稳定运行（微信容器约 0.4–0.5GB）。
+
+## 快速开始（一键安装）
+
+准备：
+
+- 一台 Linux 云服务器：Debian/Ubuntu 或 CentOS/OpenCloudOS/RHEL 系，x86_64 或 arm64，建议 ≥2GB 内存、2 核（1.7GB+swap 也可）
+- 手机已解锁 BL、root 并安装 KernelSU（推荐，有模块设置页）或 Magisk
+- 云服务器安全组能放行信号端口（默认 18787）；Web 后台端口（默认 18789）按需放行
+
+在服务器上执行一条命令：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/aQiZz123/wechat-wake/main/install.sh | sudo bash
+```
+
+脚本会自动：检测/安装 Docker → 生成随机令牌 → 部署信号服务（systemd）→ 部署微信容器（限内存 1100MB）→ 部署 **Web 后台**（systemd，默认 18789，随机管理员密码）→ 放行信号端口本机防火墙 → 探测公网 IP 并生成预填地址+令牌的手机模块 zip（`/root/wechat-wake-magisk.zip`）→ 打印后台地址、管理员密码和后续步骤。
+
+也可以克隆仓库手动跑：
+
+```bash
+git clone https://github.com/aQiZz123/wechat-wake.git
+cd wechat-wake
+sudo bash install.sh
+```
+
+可选环境变量：`WECHAT_ACCOUNTS=2`（微信账号数，多账号见下）、`SERVER_IP=1.2.3.4`（手动指定公网 IP）、`WAKE_PORT=18787`（信号端口）、`ADMIN_PORT=18789`（Web 后台端口）、`RESET_ADMIN_PASSWORD=1`（重置后台密码）、`REPO_URL=https://github.com/aQiZz123/wechat-wake`（自举下载地址）、`BUILD_FROM_SOURCE=1`（用本机 Go 编译信号服务而非预编译二进制）。
+
+脚本幂等：重跑不会覆盖已有令牌、后台密码和微信数据。
+
+## 安装后两步（Web 后台，不用 SSH 隧道）
+
+### 1. 打开 Web 后台扫码登录
+
+安装结束时会打印后台地址和管理员密码（只显示一次，请记好；忘记了用
+`RESET_ADMIN_PASSWORD=1 sudo bash install.sh` 重置）。先在云控制台
+**安全组放行 TCP 18789**，然后浏览器打开：
+
+```
+http://1.2.3.4:18789     # 换成你的服务器 IP
+```
+
+<!-- 截图占位：后台首页/扫码页截图放这里 docs/admin.png -->
+
+登录后后台里可以：
+
+- **扫码登录云上微信**：页面内嵌微信网页桌面，自动连接缩放，手机微信扫码即可（首次启动容器要下载微信，等 1-2 分钟；画面没出来点「重新加载画面」）；
+- **多账号管理**：添加/改名/启动/停止/重启/删除微信账号，扫码页按账号切换；
+- **看状态**：手机连接数、账号运行数、容器总内存、服务器内存、最近唤醒事件（标注账号名，不显示消息正文）；
+- **下载预填模块**、看「通用模块填写信息」（服务器地址+令牌）；
+- **看日志**（watcher/信号服务/容器，令牌与正文已脱敏）。
+
+> ⚠️ 后台安全：后台有随机密码登录（失败限速），所有接口和扫码画面都需登录态；
+> 但它是**明文 HTTP** 且能看到微信画面。强烈建议配合反向代理 HTTPS 访问，
+> 或只在内网/VPN 里打开；不用时在安全组关闭 18789。脚本不会自动放行后台端口。
+> 不想暴露后台端口也可以用旧方式：SSH 隧道
+> `ssh -L 18788:127.0.0.1:18788 root@1.2.3.4` 后打开
+> `http://127.0.0.1:18788/vnc.html?autoconnect=true&resize=scale` 扫码。
+
+### 2. 手机刷模块并设置服务器地址
+
+模块有两种，任选其一：
+
+**A. 通用版（推荐，一次刷入长期用）**：下载 Release 里的
+`wechat-wake-magisk-generic.zip`（或自己跑
+`bash scripts/build-generic-module.sh` 生成），在 KernelSU/Magisk 里刷入、重启手机，然后填服务器地址：
+
+- **KernelSU**：打开管理器 → 本模块 → 设置页，填服务器地址（如
+  `http://1.2.3.4:18787`）和令牌（在服务器 Web 后台「通用模块填写信息」里看），
+  点保存——守护进程自动热加载重连，**不用重启手机**。设置页还能看连接状态、测试唤醒。
+- **Magisk**：手机浏览器打开 `http://127.0.0.1:18790`（守护进程本机配置页，
+  只绑本机），填同样的地址和令牌保存；或点模块的「执行」按钮看当前配置。
+
+配置保存在 `/data/adb/wechat-wake/config.env`，更新模块不会被覆盖；
+以后换服务器只改设置页，不用重新打包刷模块。未配置时守护进程会等待配置、不崩溃。
+
+**B. 预填版（便利）**：服务器 Web 后台一键下载 `wechat-wake-magisk.zip`
+（或 `scp root@1.2.3.4:/root/wechat-wake-magisk.zip .`），刷入重启即可，
+地址令牌已预填，无需设置。换服务器需重新下载预填版，或改用通用版在设置页改。
+
+### 验证
+
+后台首页「手机连接数」应为 1（或服务器上
+`curl http://127.0.0.1:18787/health`）。划掉手机微信后台，
+用另一个微信号发消息，几秒内应弹出微信原生通知。
+
+**别忘了**：云服务器控制台「安全组」放行 TCP 18787，否则手机连不上。
+
+## 多微信账号
+
+一个人多个微信号、同一台手机收通知时用：一账号一个容器，几个账号的
+watcher 都向同一信号服务发唤醒，**手机模块不用改、不用多刷**，任一账号
+来消息都唤醒手机微信弹原生通知。后台最近事件会标注是哪个账号。
+
+两种加账号方式：
+
+```bash
+# 方式一：安装时一次装 N 个
+curl -fsSL https://raw.githubusercontent.com/aQiZz123/wechat-wake/main/install.sh | WECHAT_ACCOUNTS=2 sudo -E bash
+# 已装单账号升级多账号：重跑 install.sh 并带 WECHAT_ACCOUNTS=2 即可，
+# 账号1 保留原容器 wechat-cloud 与 config/ 数据，不丢登录；只增不减。
+```
+
+方式二：装完后在 Web 后台「微信账号」点**添加账号**，自动分配容器
+（`wechat-cloud-<id>`）、数据目录（`accounts/<id>/config/`）和网页桌面
+本机端口（18788 起递增，跳过信号/后台端口），创建并启动后切换到该账号
+扫码页，用对应微信号扫码。后台还能改名、启动/停止/重启、删除账号
+（二次确认；可选同时删除该账号数据，删数据不可恢复；最后一个账号不能删）。
+
+注意：
+
+- **内存**：每账号约 0.4–0.6GB（容器限额 1100MB/账号）。2 个账号建议
+  服务器 ≥2.5GB 或加 swap，3 个以上按每账号 +0.6GB 估。账号共享已下载的
+  微信缓存（`cache/`），不重复占磁盘。
+- **每账号分别扫码**：每个账号用对应微信号在后台切换扫码登录一次。
+- **别挤掉登录**：同一微信号在其他电脑端（PC 微信等）登录可能挤掉云上
+  该账号会话；手机/平板登录不影响。掉登录后在后台切到该账号重新扫码，
+  掉登录期间消息不会补唤醒。
+- 账号列表在 `/opt/wechat-cloud/accounts.json`，`docker-compose.yml` 由
+  后台/install.sh 按它生成，勿手改；增删账号请走后台。
+- 这是「一个人多号」模型；多人共用一台服务器、每人独立令牌隔离不在
+  本项目范围（信号会广播给所有已连接手机）。
+
+## 手动部署（不用 install.sh）
+
+1. **信号服务**：把 `bin/wake-server-linux-amd64`（或 arm64）放到服务器，设置环境变量 `WAKE_TOKEN=<随机令牌>`、`WAKE_PORT=18787` 后运行；建议用 systemd 托管（`install.sh` 里有现成 unit 写法）。
+2. **微信容器**：进入 `wechat-cloud/`，写 `relay.env`（`RELAY_TOKEN=<同上令牌>`、`RELAY_URL=http://host.docker.internal:18787/wake`），执行 `docker compose up -d --build`。
+3. **Web 后台**（可选）：`admin/admin.py` 零依赖 Python 标准库。先
+   `python3 admin/admin.py --hash-password '你的密码'` 生成哈希，设置环境变量
+   `ADMIN_PASSWORD_HASH=<哈希>`、`ADMIN_PORT=18789` 后运行，建议 systemd 托管。
+4. **手机模块**：通用版跑 `bash scripts/build-generic-module.sh` 生成 zip，
+   刷入后在 KernelSU 模块设置页（或 Magisk 打开 `http://127.0.0.1:18790`）填地址令牌；
+   预填版把 `magisk/` 打包成 zip，其中 `config.env` 由 `config.env.template`
+   改名并填 `SERVER_URL=http://<服务器IP>:18787`、`TOKEN=<同上令牌>`。
+
+## 预编译二进制与自行编译
+
+`bin/` 下是预编译二进制，方便一键安装免装 Go：
+
+| 文件 | 用途 |
+|---|---|
+| `wake-server-linux-amd64` / `-arm64` | 服务器信号服务 |
+| `wake-client-android-arm64` | 手机守护进程（Magisk 模块内） |
+
+它们由 `server/`、`phone/` 源码编译（Go，零第三方依赖）。不信任预编译二进制可自行编译替换：
+
+```bash
+# 信号服务
+cd server && CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o wake-server .
+# 手机守护进程（Android arm64）
+cd phone && CGO_ENABLED=0 GOOS=android GOARCH=arm64 go build -trimpath -ldflags='-s -w' -o wake-client .
+```
+
+## 项目结构
+
+```
+install.sh          一键安装脚本（支持 curl 自举下载）
+admin/              Web 后台（Python 标准库零依赖，扫码/状态/下载模块）
+server/             wake-server 信号服务源码（Go）
+phone/              手机守护进程源码（Go，配置热加载+本机配置页）
+magisk/             手机模块模板（KernelSU/Magisk 通用，含 webroot 设置页）
+scripts/            打包通用模块等脚本
+wechat-cloud/       Linux 微信容器（Dockerfile/entrypoint/AT-SPI watcher）
+bin/                预编译二进制
+```
+
+服务器部署位置：`/opt/wechat-wake/`（信号服务+后台+令牌/密码哈希）、`/opt/wechat-cloud/`（微信容器，`accounts.json` 账号列表，`config/` 为账号1数据、`accounts/<id>/config/` 为其他账号数据，勿删）。手机配置：`/data/adb/wechat-wake/config.env`。
+
+## 常见问题
+
+- **手机连不上（clients=0）**：安全组没放行 18787；或服务器在国内、用了未备案域名访问非标准端口被拦截——模块里用**服务器 IP 直连**，别用域名。
+- **后台扫码画面一直加载**：首次构建/下载微信未完成，等 1-2 分钟点「重新加载画面」；看后台容器日志确认微信已启动。SSH 隧道方式下浏览器代理插件可能拦截 127.0.0.1，关掉或换浏览器，隧道窗口保持开着。
+- **后台打不开/忘记密码**：安全组是否放行 18789；`systemctl status wechat-wake-admin`；忘记密码用 `RESET_ADMIN_PASSWORD=1 sudo bash install.sh` 重置。
+- **换服务器/换令牌后手机连不上**：KernelSU 设置页（或 `http://127.0.0.1:18790`）改新地址令牌保存即可，自动重连不用重启。
+- **收到消息但不唤醒**：先看 `curl http://127.0.0.1:18787/health` 的 clients；再看 watcher 日志 `docker exec wechat-cloud tail -f /home/wechat/watcher.log` 是否检测到变化；手机端日志 `/data/local/tmp/wechat-wake.log`。
+- **微信被冰箱深度冻结**：唤醒可能无效，普通划后台/关自启动没问题。
+- **内存不够**：加 swap（`fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile`），容器已限内存保护宿主机。
+- **云上微信掉登录**：打开 Web 后台切到该账号重新扫码；掉登录期间的消息不会补唤醒。多账号时确认扫的是对应微信号。
+- **多账号内存不够/容器被杀**：每账号约 0.4–0.6GB，加 swap 或在后台停止不用的账号；看后台容器总内存与可用内存。
+- **换令牌**：改 `/opt/wechat-wake/wake.env` 后重跑 install.sh（自动同步各账号 relay.env）并重启容器，手机端在设置页改新令牌保存。
+
+## 风险与免责声明
+
+- **微信为腾讯专有软件**，本项目不分发、不修改微信客户端；容器首次启动时从腾讯官方 CDN 下载官方 Linux 版微信，由使用者自行使用。
+- 本项目**仅供个人自用**学习研究，请勿用于批量账号、营销、骚扰等用途；使用后果自负。
+- 微信登录在云服务器 IP 上可能触发**异地登录验证或账号限制**，机房 IP、境外 IP 风险更高；国内云相对稳，但**不保证账号安全**，重要账号请谨慎。
+- 聊天记录会同步到云服务器的微信容器中，服务器安全由使用者负责；微信网页桌面只绑本机端口，Web 后台反代它供扫码——后台务必用强随机密码（脚本自动生成），建议反代 HTTPS 或仅内网/VPN 访问，不用时关闭安全组 18789。
+- 信号服务默认 **明文 HTTP**，令牌在网络上可见（信号不含消息内容）。建议自行加 TLS 反向代理或 VPN/隧道，并修改模块 `SERVER_URL`。
+- 微信版本更新可能改变无障碍树结构导致监听失效；本项目不承诺长期兼容。
+- 本软件按 MIT 协议以"现状"提供，不附带任何担保。
+
+## 卸载
+
+```bash
+systemctl disable --now wechat-wake wechat-wake-admin
+cd /opt/wechat-cloud && docker compose down
+rm -rf /opt/wechat-wake /opt/wechat-cloud /etc/systemd/system/wechat-wake.service /etc/systemd/system/wechat-wake-admin.service
+```
+
+手机端在 KernelSU/Magisk 里移除模块并重启；配置目录 `/data/adb/wechat-wake/` 默认保留，彻底清除请手动删除。
+
+## License
+
+[MIT](LICENSE)
