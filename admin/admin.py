@@ -229,9 +229,15 @@ def write_account_files(account):
     finally:
         os.close(fd)
     try:
+        # 容器内 watcher 以 uid 1000 运行，root 写的 600 文件它读不到，
+        # 会导致唤醒信号发不出去；属主改为 1000 后保持 600。
+        os.chown(relay_path, 1000, 1000)
         os.chmod(relay_path, 0o600)
     except OSError:
-        pass
+        try:
+            os.chmod(relay_path, 0o644)
+        except OSError:
+            pass
 
 
 def render_compose(accounts):
