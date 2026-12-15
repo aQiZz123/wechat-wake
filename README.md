@@ -163,6 +163,17 @@ curl -fsSL https://raw.githubusercontent.com/aQiZz123/wechat-wake/main/install.s
 - 这是「一个人多号」模型；多人共用一台服务器、每人独立令牌隔离不在
   本项目范围（信号会广播给所有已连接手机）。
 
+## 平板版（与 PC 共存）
+
+常开 PC 微信的用户，云容器会被 PC 踢掉线。替代方案：**平板监听版**
+（`tablet/`）——一台常插电的安卓平板登录微信 **Pad 版**（独立设备类，
+与 PC、手机互不互踢），装上本项目平板 App 监听微信通知，
+有新消息/来电就给同一个 wake-server 发唤醒信号。
+手机 KSU/Magisk 模块完全通用、不用改；服务器甚至可以只跑信号服务、
+停掉微信容器省内存。一台平板监听一个账号，小号需第二台平板或继续用容器。
+
+安装与保活设置见 [tablet/README.md](tablet/README.md)。
+
 ## 更新到新版本
 
 服务器端重跑一键命令即可（幂等：令牌、管理员密码、微信登录数据和
@@ -222,6 +233,7 @@ phone/              手机守护进程源码（Go，配置热加载+本机配置
 magisk/             手机模块模板（KernelSU/Magisk 通用，含 webroot 设置页）
 scripts/            打包通用模块等脚本
 wechat-cloud/       Linux 微信容器（Dockerfile/entrypoint/AT-SPI watcher）
+tablet/             平板监听 App（原生 Java，与 PC 共存，见 tablet/README.md）
 bin/                预编译二进制
 ```
 

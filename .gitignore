@@ -1,0 +1,22 @@
+!*.env.template
+# 令牌与本地配置（绝不入库）
+# 微信数据与缓存
+# 构建产物
+# 编辑器/系统
+*.env
+*.tar.gz
+*.zip
+.DS_Store
+__pycache__/
+admin.env
+cache/
+config.env
+config/
+relay.env
+wake.env
+accounts.json
+accounts/
+
+# 平板 App 构建中间产物
+tablet/build/
+*.apk
