@@ -19,7 +19,7 @@
 # ============================================================
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-.}")" && pwd)"
 WAKE_PORT="${WAKE_PORT:-18787}"
 ADMIN_PORT="${ADMIN_PORT:-18789}"
 WECHAT_ACCOUNTS="${WECHAT_ACCOUNTS:-1}"
@@ -56,7 +56,7 @@ warn() { echo -e "\033[1;33m[警告]\033[0m $*";}
 die() { echo -e "\033[1;31m[失败]\033[0m $*" >&2; exit 1;}
 
 # ---------- 0. 前置检查 ----------
-[ "$(id -u)" = "0"] || die "请以 root 运行：sudo bash install.sh"
+[ "$(id -u)" = "0" ] || die "请以 root 运行：sudo bash install.sh"
 command -v systemctl >/dev/null 2>&1 || die "需要 systemd 的 Linux（Debian/Ubuntu/CentOS/OpenCloudOS/RHEL）"
 
 ARCH_RAW="$(uname -m)"
@@ -68,7 +68,7 @@ esac
 log "系统架构：$ARCH_RAW -> $ARCH"
 
 OS_ID="unknown"; OS_LIKE=""
-if [ -r /etc/os-release]; then
+if [ -r /etc/os-release ]; then
 # shellcheck disable=SC1091
 . /etc/os-release
 OS_ID="${ID:-unknown}"; OS_LIKE="${ID_LIKE:-}"
@@ -91,7 +91,7 @@ NEED_MB=$((WECHAT_ACCOUNTS * 600 + 512))
 if [ "$MEM_MB" -lt "$NEED_MB" ]; then
 warn "$WECHAT_ACCOUNTS 个账号预计需约 ${NEED_MB}MB 内存（每账号约 0.4-0.6GB），当前 ${MEM_MB}MB 偏紧，建议加 swap 或减少账号数"
 fi
-if [ "$MEM_MB" -lt 1800] && [ "$SWAP_MB" -lt 1024]; then
+if [ "$MEM_MB" -lt 1800 ] && [ "$SWAP_MB" -lt 1024 ]; then
 warn "内存偏小：微信容器限 1100MB/账号，建议内存≥2GB（多账号按每账号 +0.6GB 估），或先加 swap："
 warn " fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile"
 warn " echo '/swapfile none swap sw 0 0' >> /etc/fstab"
@@ -125,7 +125,7 @@ fi
 
 if command -v docker >/dev/null 2>&1; then
 log "Docker 已安装：$(docker --version)"
-elif [ "${SKIP_DOCKER_INSTALL:-0}" = "1"]; then
+elif [ "${SKIP_DOCKER_INSTALL:-0}" = "1" ]; then
 die "未检测到 Docker 且 SKIP_DOCKER_INSTALL=1，请先装 Docker"
 else
 install_docker
@@ -145,7 +145,7 @@ log "Compose 命令：$COMPOSE"
 
 # ---------- 2. 令牌（幂等：已有则复用） ----------
 mkdir -p "$WAKE_DIR" "$CLOUD_DIR"
-if [ -f "$WAKE_DIR/wake.env"] && grep -q '^WAKE_TOKEN=.\+' "$WAKE_DIR/wake.env"; then
+if [ -f "$WAKE_DIR/wake.env" ] && grep -q '^WAKE_TOKEN=.\+' "$WAKE_DIR/wake.env"; then
 TOKEN="$(sed -n 's/^WAKE_TOKEN=//p' "$WAKE_DIR/wake.env" | head -n1)"
 log "检测到已有令牌，复用（重跑不换令牌，手机模块不用重刷）"
 else
@@ -156,7 +156,7 @@ TOKEN="$(head -c 48 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-48)"
 fi
 log "已生成随机令牌"
 fi
-[ -n "$TOKEN"] || die "令牌生成失败"
+[ -n "$TOKEN" ] || die "令牌生成失败"
 
 # ---------- 3. wake-server 信号服务 ----------
 log "部署 wake-server 到 $WAKE_DIR …"
@@ -242,13 +242,13 @@ warn " 但仍强烈建议配合反代 HTTPS 或只在内网/VPN/SSH 隧道里访
 
 # ---------- 6. 生成预填 Magisk 模块 ----------
 SERVER_IP="${SERVER_IP:-}"
-if [ -z "$SERVER_IP"] && command -v curl >/dev/null 2>&1; then
+if [ -z "$SERVER_IP" ] && command -v curl >/dev/null 2>&1; then
 for u in https://ifconfig.me https://api.ipify.org https://ipinfo.io/ip; do
 SERVER_IP="$(curl -s -m 5 "$u" 2>/dev/null | tr -d ' \n' || true)"
 case "$SERVER_IP" in *.*.*.*) break;; *) SERVER_IP="";; esac
 done
 fi
-if [ -z "$SERVER_IP"]; then
+if [ -z "$SERVER_IP" ]; then
 SERVER_IP="你的服务器公网IP"
 warn "未能自动探测公网 IP，模块里先填占位符；刷入前请改，或用 SERVER_IP=x.x.x.x 重跑"
 fi

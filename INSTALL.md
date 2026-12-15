@@ -21,6 +21,12 @@ SSH 登录服务器，执行一条命令：
 curl -fsSL https://raw.githubusercontent.com/aQiZz123/wechat-wake/main/install.sh | sudo bash
 ```
 
+国内服务器拉不到 raw.githubusercontent.com 时，用镜像（内容相同）：
+
+```bash
+curl -fsSL https://cdn.jsdelivr.net/gh/aQiZz123/wechat-wake@main/install.sh | sudo bash
+```
+
 多账号一次装好（例：2 个）：
 
 ```bash

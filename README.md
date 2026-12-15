@@ -43,6 +43,12 @@ Linux 版微信在容器里不发桌面通知，常规"拦截通知转发"走不
 curl -fsSL https://raw.githubusercontent.com/aQiZz123/wechat-wake/main/install.sh | sudo bash
 ```
 
+国内服务器拉不到 raw.githubusercontent.com 时，用镜像（内容相同）：
+
+```bash
+curl -fsSL https://cdn.jsdelivr.net/gh/aQiZz123/wechat-wake@main/install.sh | sudo bash
+```
+
 脚本会自动：检测/安装 Docker → 生成随机令牌 → 部署信号服务（systemd）→ 部署微信容器（限内存 1100MB）→ 部署 **Web 后台**（systemd，默认 18789，随机管理员密码）→ 放行信号端口本机防火墙 → 探测公网 IP 并生成预填地址+令牌的手机模块 zip（`/root/wechat-wake-magisk.zip`）→ 打印后台地址、管理员密码和后续步骤。
 
 也可以克隆仓库手动跑：
