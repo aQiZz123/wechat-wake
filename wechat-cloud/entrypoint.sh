@@ -70,6 +70,11 @@ EOT
 for cand in /usr/libexec/at-spi-bus-launcher /usr/lib/at-spi2-core/at-spi-bus-launcher; do
   [ -x "$cand" ] && { "$cand" --launch-immediately & break; }
 done
+# Single desktop: otherwise mouse wheel over the web desktop switches
+# Openbox workspaces and the WeChat window "disappears".
+mkdir -p "$HOME/.config/openbox"
+sed -e 's|<number>4</number>|<number>1</number>|' \
+    /etc/xdg/openbox/rc.xml > "$HOME/.config/openbox/rc.xml" 2>/dev/null || true
 openbox >/dev/null 2>&1 &
 x11vnc -display "$DISPLAY" -localhost -forever -shared -nopw -rfbport 5900 \
   -noxdamage -wait 5 -defer 5 -threads >/dev/null 2>&1 &

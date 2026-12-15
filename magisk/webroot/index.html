@@ -34,7 +34,7 @@ button.ghost{background:transparent;color:var(--text);border:1px solid var(--bor
 Magisk 用户可用手机浏览器打开 http://127.0.0.1:18790 配置。
 </div>
 <label for="serverUrl">服务器地址 SERVER_URL</label>
-<input id="serverUrl" placeholder="http://1.2.3.4:18787" autocomplete="off" autocapitalize="off">
+<input id="serverUrl" placeholder="1.2.3.4（端口不用填）" autocomplete="off" autocapitalize="off">
 <label for="token">令牌 TOKEN</label>
 <input id="token" placeholder="部署时生成的随机令牌" autocomplete="off" autocapitalize="off">
 <label for="wakeMode">唤醒方式 WAKE_MODE</label>
@@ -57,9 +57,11 @@ const FALLBACK_PATH = "/data/adb/modules/wechat-wake-on-push/config.env";
 // ---- 纯函数（可单测）----
 function validateConfig(serverUrl, token, wakeMode) {
   serverUrl = String(serverUrl || "").trim().replace(/\/+$/, "");
+  if (serverUrl && serverUrl.indexOf("://") < 0) serverUrl = "http://" + serverUrl;
+  if (/^http:\/\/[^\/:]+$/.test(serverUrl)) serverUrl += ":18787"; // 端口固定，不用填
   token = String(token || "").trim();
   if (!/^https?:\/\/[A-Za-z0-9.\-_:[\]]+(:\d{1,5})?(\/[A-Za-z0-9\-._~\/]*)?$/.test(serverUrl))
-    return {ok:false, error:"服务器地址格式不对，应如 http://1.2.3.4:18787"};
+    return {ok:false, error:"服务器地址格式不对，填 IP 或域名即可，如 1.2.3.4"};
   if (!/^[A-Za-z0-9_\-]{8,128}$/.test(token))
     return {ok:false, error:"令牌格式不对（8-128 位字母/数字/-/_）"};
   if (["auto","broadcast","activity"].indexOf(wakeMode) < 0) wakeMode = "auto";

@@ -76,6 +76,9 @@ func loadConfig() bool {
 			parsed, chosen = p, fallbackPath
 		}
 	}
+	if v := parsed["SERVER_URL"]; v != "" {
+		parsed["SERVER_URL"] = normalizeServerURL(v)
+	}
 	// 环境变量可覆盖（便于测试）
 	for _, k := range []string{"SERVER_URL", "TOKEN", "WAKE_MODE", "WAKE_CMD", "NOTIFY_CMD", "COOLDOWN", "LOG_FILE"} {
 		if v := os.Getenv(k); v != "" {
@@ -87,6 +90,30 @@ func loadConfig() bool {
 	activePath = chosen
 	mu.Unlock()
 	return configured()
+}
+
+// normalizeServerURL：端口固定 18787，用户只填 IP/域名即可。
+// 接受 "1.2.3.4"、"example.com"、"http://1.2.3.4"（自动补 :18787）；
+// 已带端口或 https（反代）保持原样。
+func normalizeServerURL(u string) string {
+	u = strings.TrimRight(strings.TrimSpace(u), "/")
+	if u == "" || strings.Contains(u, "__") {
+		return u
+	}
+	if !strings.Contains(u, "://") {
+		u = "http://" + u
+	}
+	parsed, err := url.Parse(u)
+	if err != nil || parsed.Host == "" {
+		return u
+	}
+	if parsed.Scheme == "http" && parsed.Port() == "" {
+		parsed.Host = parsed.Hostname() + ":18787"
+		if strings.Contains(parsed.Hostname(), ":") { // IPv6
+			parsed.Host = "[" + parsed.Hostname() + "]:18787"
+		}
+	}
+	return strings.TrimRight(parsed.String(), "/")
 }
 
 func getCfg(k string) string {
@@ -389,7 +416,7 @@ border-radius:8px;padding:12px;font-size:16px}
 <form method="POST" action="/save">
 <input type="hidden" name="nonce" value="%s">
 <label>服务器地址 SERVER_URL</label>
-<input name="server_url" value="%s" placeholder="http://1.2.3.4:18787" required>
+<input name="server_url" value="%s" placeholder="1.2.3.4（端口不用填）" required>
 <label>令牌 TOKEN（留空表示不修改当前令牌）</label>
 <input name="token" value="" placeholder="当前：%s" autocomplete="off">
 <label>唤醒方式 WAKE_MODE</label>
@@ -421,7 +448,7 @@ func saveConfig(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "校验失败，请从配置页重新提交", 403)
 		return
 	}
-	serverURL := strings.TrimRight(strings.TrimSpace(r.FormValue("server_url")), "/")
+	serverURL := normalizeServerURL(r.FormValue("server_url"))
 	token := strings.TrimSpace(r.FormValue("token"))
 	if token == "" {
 		token = getCfg("TOKEN") // 留空保留旧令牌
@@ -432,7 +459,7 @@ func saveConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	parsed, err := url.Parse(serverURL)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		http.Redirect(w, r, "/?msg="+url.QueryEscape("服务器地址格式不对，应如 http://1.2.3.4:18787"), 303)
+		http.Redirect(w, r, "/?msg="+url.QueryEscape("服务器地址格式不对，填 IP 或域名即可，如 1.2.3.4"), 303)
 		return
 	}
 	if len(token) < 8 || strings.Contains(token, "__") {
