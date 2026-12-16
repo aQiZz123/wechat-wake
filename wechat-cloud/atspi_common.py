@@ -409,6 +409,79 @@ def diff_texts(old: list[str], new: list[str]) -> list[str]:
     return out
 
 
+# --------------------------------------------------------------------------
+# Left-nav unread badge (pixel based: AT-SPI exposes the badge only as an
+# empty 17x17 filler with no digit text, so the watcher counts red
+# pixels in the badge region via X11 instead)
+# --------------------------------------------------------------------------
+
+def find_chat_nav(root: Node) -> dict | None:
+    """Locate the left-nav chat button (微信) and its badge region.
+
+    Real layout (1280x1600): push button x=1 y=97 w=60 h=36, badge
+    filler x=34 y=99 w=17 h=17 (top-right of the icon). Returns
+    {center:(x,y), badge:(x,y,w,h)} or None.
+    """
+    for node, _ in walk(root):
+        if node.role.strip().lower() != "push button":
+            continue
+        if node_text(node) != "微信":
+            continue
+        e = node.extents or {}
+        x, y = e.get("x", 9999), e.get("y", 9999)
+        w, h = e.get("width", 0), e.get("height", 0)
+        if x < 100 and 30 <= w <= 90 and 24 <= h <= 60:
+            return {
+                "center": (x + w // 2, y + h // 2),
+                # Badge sits top-right of the icon; sample a bit
+                # wider than 17px to catch two-digit badges.
+                "badge": (x + w - 28, max(0, y - 2), 28, 24),
+            }
+    return None
+
+
+def count_red_pixels(data: bytes, bytes_per_line: int,
+                     width: int, height: int) -> int:
+    """Count badge-red pixels in a 32bpp BGRA X11 image buffer."""
+    red = 0
+    for row in range(height):
+        base = row * bytes_per_line
+        for col in range(width):
+            o = base + col * 4
+            if o + 2 >= len(data):
+                return red
+            b, g, r = data[o], data[o + 1], data[o + 2]
+            if r > 180 and g < 110 and b < 110:
+                red += 1
+    return red
+
+
+class BadgeMonitor:
+    """Unread-badge red-pixel state machine.
+
+    Fires when the badge appears (absent -> present) or grows
+    noticeably while present (digit count / width increase, e.g.
+    9 -> 10 unread). Shrinking/disappearing (read elsewhere) only
+    updates the baseline. First sample is baseline, never fires.
+    """
+
+    PRESENT_MIN = 20   # red px for a one-digit badge (~17x17 disc)
+    GROW_MIN = 15      # extra red px signalling more unread
+
+    def __init__(self):
+        self.prev: int | None = None
+
+    def update(self, red: int) -> bool:
+        prev, self.prev = self.prev, red
+        if prev is None:
+            return False
+        if prev < self.PRESENT_MIN <= red:
+            return True
+        if red >= self.PRESENT_MIN and red - prev >= self.GROW_MIN:
+            return True
+        return False
+
+
 class Debouncer:
     """Coalesce bursts: emit pending events after `quiet` seconds of calm,
     at most `max_wait` after the first pending event. Pure logic, clock

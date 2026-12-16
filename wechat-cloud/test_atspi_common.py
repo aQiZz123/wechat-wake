@@ -2,7 +2,8 @@
 """Unit tests for session extraction / merge (scroll false-positive fix)."""
 import unittest
 
-from atspi_common import Entry, Node, extract_entries, merge_entries
+from atspi_common import (BadgeMonitor, Entry, Node, count_red_pixels,
+                          extract_entries, find_chat_nav, merge_entries)
 
 
 def row(name, x=235, y=145, w=240, h=65):
@@ -86,6 +87,39 @@ class MergeTest(unittest.TestCase):
         ev = merge_entries(base, [Entry("张三", "新消息")])
         self.assertEqual(len(ev), 1)
         self.assertEqual(ev[0].preview, "新消息")
+
+
+class BadgeTest(unittest.TestCase):
+    def test_find_chat_nav(self):
+        root = Node(role="frame", children=[
+            Node(role="push button", name="微信",
+                 extents={"x": 1, "y": 97, "width": 60, "height": 36}),
+            Node(role="push button", name="通讯录",
+                 extents={"x": 1, "y": 145, "width": 60, "height": 36}),
+        ])
+        nav = find_chat_nav(root)
+        self.assertEqual(nav["center"], (31, 115))
+        x, y, w, h = nav["badge"]
+        self.assertTrue(30 <= x <= 40 and 90 <= y <= 100)
+
+    def test_find_chat_nav_missing(self):
+        self.assertIsNone(find_chat_nav(Node(role="frame")))
+
+    def test_count_red_pixels(self):
+        # 2x2 BGRA: red, green, white, dark red
+        data = bytes([0, 0, 255, 0, 0, 200, 0, 0,
+                      255, 255, 255, 0, 0, 50, 200, 0])
+        self.assertEqual(count_red_pixels(data, 8, 2, 2), 2)
+
+    def test_badge_monitor(self):
+        m = BadgeMonitor()
+        self.assertFalse(m.update(0))      # baseline
+        self.assertFalse(m.update(0))
+        self.assertTrue(m.update(120))     # badge appears
+        self.assertFalse(m.update(125))    # same digit, jitter
+        self.assertTrue(m.update(170))     # grows (more unread)
+        self.assertFalse(m.update(0))      # read elsewhere
+        self.assertTrue(m.update(120))     # appears again
 
 
 if __name__ == "__main__":

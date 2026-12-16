@@ -17,6 +17,12 @@ Secrets come from environment variables only:
     SCROLL_INTERVAL_SEC 定期滚动会话列表逐屏读取的间隔 (默认 30; 0 = 关闭)。
                        置顶会话占满可见区时, 非置顶新消息在列表下方,
                        不滚动读不到
+    BADGE_WATCH        左侧导航未读角标监测 (默认 1; 0 = 关闭)。角标在
+                       AT-SPI 里只是无文本 filler, 改用 X11 数角标区域
+                       红色像素; 角标出现/变大立即抓会话差分, 不等轮询
+    BADGE_DOUBLE_CLICK 角标变化但可见区差分无事件时, 双击导航聊天图标
+                       定位到未读会话再抓差分 (默认 1; 0 = 关闭)。
+                       注意: 双击可能打开该会话并同步已读
 With neither RELAY_URL nor WXPUSHER_SPT set it runs in dry-run print mode.
 
 Optional trigger: --db-glob '/home/wechat/**/message_*.db' stats those files
@@ -35,7 +41,9 @@ import sys
 import time
 import urllib.request
 
-from atspi_common import Debouncer, Event, collect_texts, diff_texts, extract_entries, merge_entries, walk
+from atspi_common import (BadgeMonitor, Debouncer, Event, collect_texts,
+                          count_red_pixels, diff_texts, extract_entries,
+                          find_chat_nav, merge_entries, walk)
 from atspi_live import AtspiUnavailable, snapshot
 
 WXPUSHER_URL = "https://wxpusher.zjiecode.com/api/send/message/simple-push"
@@ -267,6 +275,84 @@ def session_list_center(root) -> tuple[int, int] | None:
     return x, y
 
 
+class BadgeCapture:
+    """Count red pixels in the nav badge region via libX11 (ctypes).
+
+    No extra deps: XGetImage on the root window, 28x24 region, cheap
+    enough to poll every 0.5s. Any failure disables badge watching
+    silently (regular polling/scroll scan still cover detection).
+    """
+
+    def __init__(self):
+        self.ok = False
+        try:
+            import ctypes
+            self._ctypes = ctypes
+            x11 = ctypes.CDLL("libX11.so.6")
+
+            class XImage(ctypes.Structure):
+                _fields_ = [
+                    ("width", ctypes.c_int), ("height", ctypes.c_int),
+                    ("xoffset", ctypes.c_int), ("format", ctypes.c_int),
+                    ("data", ctypes.POINTER(ctypes.c_char)),
+                    ("byte_order", ctypes.c_int),
+                    ("bitmap_unit", ctypes.c_int),
+                    ("bitmap_bit_order", ctypes.c_int),
+                    ("bitmap_pad", ctypes.c_int),
+                    ("depth", ctypes.c_int),
+                    ("bytes_per_line", ctypes.c_int),
+                    ("bits_per_pixel", ctypes.c_int),
+                    ("red_mask", ctypes.c_ulong),
+                    ("green_mask", ctypes.c_ulong),
+                    ("blue_mask", ctypes.c_ulong),
+                ]
+
+            self._XImage = XImage
+            x11.XOpenDisplay.restype = ctypes.c_void_p
+            x11.XDefaultRootWindow.restype = ctypes.c_ulong
+            x11.XGetImage.restype = ctypes.POINTER(XImage)
+            display = os.environ.get("DISPLAY", ":99").encode()
+            self._x11 = x11
+            self._display = x11.XOpenDisplay(display)
+            if not self._display:
+                return
+            self._root = x11.XDefaultRootWindow(
+                ctypes.c_void_p(self._display))
+            self.ok = True
+        except Exception as exc:
+            print(f"角标监测不可用（不影响正常监听）: {exc}",
+                  file=sys.stderr, flush=True)
+
+    def red_pixels(self, region) -> int | None:
+        if not self.ok:
+            return None
+        x, y, w, h = region
+        ctypes = self._ctypes
+        try:
+            img = self._x11.XGetImage(
+                ctypes.c_void_p(self._display), self._root,
+                x, y, w, h, 0xFFFFFFFF, 2)  # ZPixmap
+            if not img:
+                return None
+            im = img.contents
+            data = ctypes.string_at(im.data, im.bytes_per_line * im.height)
+            red = count_red_pixels(data, im.bytes_per_line, w, h)
+            self._x11.XDestroyImage(img)
+            return red
+        except Exception:
+            return None
+
+
+def double_click_nav(center) -> None:
+    """Double-click the left-nav chat icon: WeChat jumps the session
+    list to the unread conversation. May open it (marks read)."""
+    if not shutil.which("xdotool"):
+        return
+    x, y = center
+    _xdotool("mousemove", str(x), str(y),
+             "click", "--repeat", "2", "--delay", "150", "1")
+
+
 def scroll_scan(app_pattern: str, baseline: dict, initial: bool = False) -> list[Event]:
     """Scroll the session list screen by screen, merging each screen
     into the baseline, then scroll back to the top. Catches messages
@@ -362,6 +448,18 @@ def main() -> int:
         alert_after = 180.0
     login_monitor = LoginMonitor(threshold=alert_after)
     login_monitor.update(time.monotonic(), len(prev_entries))
+    badge_watch = os.environ.get("BADGE_WATCH", "1") != "0"
+    badge_dblclick = os.environ.get("BADGE_DOUBLE_CLICK", "1") != "0"
+    badge_capture = BadgeCapture() if badge_watch else None
+    badge_monitor = BadgeMonitor()
+    nav = find_chat_nav(root) if badge_watch else None
+    badge_triggered = False
+    if badge_capture is not None and badge_capture.ok and nav:
+        red = badge_capture.red_pixels(nav["badge"])
+        if red is not None:
+            badge_monitor.update(red)
+            print(f"角标监测基线：红色像素 {red}，导航中心 {nav['center']}。",
+                  flush=True)
     debouncer = Debouncer(quiet=args.quiet)
     last_db_sig = db_signature(args.db_glob)
     last_poll = time.monotonic()
@@ -377,8 +475,18 @@ def main() -> int:
             sig = db_signature(args.db_glob)
             db_changed = sig != last_db_sig
             last_db_sig = sig
+        # Unread badge: cheap pixel check every loop (0.5s). Badge
+        # appearing/growing forces an immediate snapshot instead of
+        # waiting for the poll interval.
+        if badge_capture is not None and badge_capture.ok and nav:
+            red = badge_capture.red_pixels(nav["badge"])
+            if red is not None and badge_monitor.update(red):
+                badge_triggered = True
+                print(f"角标变化（红色像素 {red}），立即抓取会话差分。",
+                      flush=True)
         # Poll on interval, or immediately when the message DB changed.
-        if not db_changed and now - last_poll < args.interval:
+        if not db_changed and not badge_triggered \
+                and now - last_poll < args.interval:
             continue
         last_poll = now
         try:
@@ -393,11 +501,36 @@ def main() -> int:
                 push_login_event(ev, dry_run=args.dry_run)
             continue
         entries = extract_entries(root)
+        if badge_watch:
+            nav = find_chat_nav(root) or nav
         ev = login_monitor.update(now, len(entries))
         if ev:
             push_login_event(ev, dry_run=args.dry_run)
         if entries or baseline:
             events = merge_entries(baseline, entries)
+            if badge_triggered and not events and entries \
+                    and badge_dblclick and nav:
+                # Badge grew but sender is below the fold (pinned
+                # chats): double-click nav icon to jump to the
+                # unread conversation, then diff again. This may
+                # open the conversation and sync read state.
+                print("角标变化但可见区无差分，双击导航图标定位未读会话。",
+                      flush=True)
+                double_click_nav(nav["center"])
+                time.sleep(0.8)
+                try:
+                    root2, _ = snapshot(args.app)
+                except AtspiUnavailable:
+                    root2 = None
+                if root2 is not None:
+                    events += merge_entries(
+                        baseline, extract_entries(root2))
+                # Restore list to top for the regular poll/scroll.
+                center = session_list_center(root)
+                if center:
+                    _xdotool("mousemove", str(center[0]), str(center[1]),
+                             "click", "--repeat", "90",
+                             "--delay", "10", "4")
             if scroll_interval > 0 and entries and \
                     now - last_scroll >= scroll_interval:
                 last_scroll = now
@@ -411,6 +544,7 @@ def main() -> int:
             prev_texts = texts
             events = [Event(sender="微信", preview=t, kind="new")
                       for t in new_texts[:3]]
+        badge_triggered = False
         if events:
             _aid, _aname = account_info()
             print(f"检测到变化[{_aname or _aid or 'default'}]:",
