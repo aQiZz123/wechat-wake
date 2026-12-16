@@ -116,9 +116,10 @@ class BadgeTest(unittest.TestCase):
         self.assertIsNone(m.update(0, 0.0))        # baseline
         self.assertIsNone(m.update(0, 0.5))
         self.assertEqual(m.update(120, 1.0), "appear")
-        self.assertIsNone(m.update(123, 4.0))      # jitter < 5
-        self.assertEqual(m.update(129, 5.0), "grow")   # digit change +6
-        self.assertEqual(m.update(120, 8.0), "shrink") # read elsewhere
+        self.assertIsNone(m.update(121, 4.0))      # +-1 render noise
+        self.assertEqual(m.update(123, 5.0), "grow")   # any change >= 2
+        self.assertEqual(m.update(121, 8.0), "shrink") # shrink >= 2 too
+        self.assertEqual(m.update(120, 9.5), None)     # -1 noise after cooldown base
         self.assertEqual(m.update(0, 11.0), "shrink")  # badge gone
         self.assertEqual(m.update(120, 14.0), "appear")
 

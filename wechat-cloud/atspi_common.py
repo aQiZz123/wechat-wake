@@ -472,7 +472,7 @@ class BadgeMonitor:
     """
 
     PRESENT_MIN = 20   # red px for a one-digit badge (~17x17 disc)
-    CHANGE_MIN = 5     # red px delta signalling a digit change
+    CHANGE_MIN = 2     # any real change fires; only +-1 render noise ignored
     COOLDOWN_SEC = 2.0
 
     def __init__(self):
