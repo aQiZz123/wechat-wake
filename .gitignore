@@ -20,3 +20,4 @@ accounts/
 # 平板 App 构建中间产物
 tablet/build/
 *.apk
+phone-helper/build/

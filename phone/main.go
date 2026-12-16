@@ -349,8 +349,15 @@ func notifyLogin(event, data string) {
 		run("sh", "-c", cmd)
 		return
 	}
-	// root 环境用系统通知命令; 失败只记日志 (run 已记录), 不崩溃。
-	// 不同 Android 版本参数略有差异, 依次尝试两种写法。
+	// 优先经模块内嵌的通知助手 APK 发高优先级通知 (cmd notification 的
+	// shell_cmd 通道在小米等系统上被压制, 不横幅也不进通知栏)。
+	// 参数走 exec 数组, 中文/空格不经 shell 拼接。
+	if run("am", "broadcast", "-a", "com.aqizzz.wechatwake.NOTIFY",
+		"--es", "title", title, "--es", "text", text,
+		"-n", "com.aqizzz.wechatwake.helper/.NotifyReceiver") {
+		return
+	}
+	// 助手未装/广播失败时回退系统通知命令; 失败只记日志, 不崩溃。
 	if run("cmd", "notification", "post", "-t", title, "wechat-wake", text) {
 		return
 	}

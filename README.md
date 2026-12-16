@@ -207,6 +207,11 @@ curl -fsSL https://cdn.jsdelivr.net/gh/aQiZz123/wechat-wake@main/install.sh | su
 恢复登录后提醒一次。阈值可在微信容器环境变量
 `LOGIN_ALERT_AFTER_SEC` 调整（0 = 关闭）。
 
+掉线通知由模块内嵌的「微信唤醒通知助手」小应用弹出（v2.2.5 起：
+系统 `cmd notification` 的 shell 通道在小米等系统上被压制不显示）。
+助手随模块自动安装（无桌面图标、不联网、无后台常驻），通知权限由
+模块自动授予，无需手动给 KSU 或助手开权限；卸载模块时助手一并卸载。
+
 ## 手动部署（不用 install.sh）
 
 1. **信号服务**：把 `bin/wake-server-linux-amd64`（或 arm64）放到服务器，设置环境变量 `WAKE_TOKEN=<随机令牌>`、`WAKE_PORT=18787` 后运行；建议用 systemd 托管（`install.sh` 里有现成 unit 写法）。
