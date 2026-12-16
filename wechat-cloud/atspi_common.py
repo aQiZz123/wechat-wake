@@ -128,6 +128,12 @@ class Entry:
     unread: str = ""
     time: str = ""
     raw: tuple = ()
+    # Previews already seen for this sender, tracked by
+    # merge_entries. Single-line rows keyed by first token (e.g.
+    # several 公众号 rows) collide on one sender with many preview
+    # forms alternating each scroll scan; a previously-seen preview
+    # returning without an unread increase is UI noise.
+    seen_previews: tuple = ()
 
     def key(self) -> str:
         return self.sender
@@ -183,10 +189,26 @@ def extract_entries(root: Node) -> list[Entry]:
     "sender preview" is left to the verdict heuristic instead of guessing.
     Duplicate senders keep the first (topmost = most recent) occurrence.
     """
-    entries: list[Entry] = []
+    # Session-list rows live in the narrow left column (~240x65).
+    # Chat-pane message bubbles are also list items (wide, x>=700)
+    # and extract as pseudo-entries whose preview forms alternate
+    # with the real session row, firing false events every scroll
+    # scan. When session-like rows exist, only accept those.
+    def _session_like(node: Node) -> bool:
+        e = node.extents or {}
+        return (e.get("x", 9999) < 700
+                and 180 <= e.get("width", 0) <= 340
+                and 45 <= e.get("height", 0) <= 90)
+
+    has_session_rows = any(
+        node.role.strip().lower() in ENTRY_ROLES and _session_like(node)
+        for node, _ in walk(root))
+    entries: list[tuple[Entry, bool]] = []  # (entry, single_line_fallback)
     seen: set[str] = set()
     for node, _ in walk(root):
         if node.role.strip().lower() not in ENTRY_ROLES:
+            continue
+        if has_session_rows and not _session_like(node):
             continue
         texts = _descendant_texts(node)
         if not texts and node_text(node):
@@ -196,25 +218,29 @@ def extract_entries(root: Node) -> list[Entry]:
             own = node_text(node)
             parts = [p.strip() for p in own.splitlines() if p.strip()]
             entry = _entry_from_texts(parts) if len(parts) >= 2 else None
-            if entry is None:
-                e = node.extents or {}
-                if e.get("width", 0) >= 150 and 40 <= e.get("height", 0) <= 100:
-                    # Single-line row (sender only, or sender + preview
-                    # space-joined): keep whole text as preview-bearing
-                    # entry keyed by first token so diffs still fire.
-                    sender = parts[0].split(" ", 1)[0] if parts else ""
-                    if sender and sender not in _CHROME_TEXTS:
-                        entry = Entry(sender=sender, preview=own,
-                                      raw=(own,))
+            single = entry is None
+            # No single-line fallback: rows whose accessible name is
+            # one line (folded/official-account rows etc.) collide on
+            # their first token and alternate preview forms every
+            # scroll scan, firing false wakes. A real conversation
+            # with a message carries sender/preview/time lines.
             if entry and entry.sender not in seen:
                 seen.add(entry.sender)
-                entries.append(entry)
+                entries.append((entry, single))
             continue
         entry = _entry_from_texts(texts)
         if entry and entry.sender not in seen:
             seen.add(entry.sender)
-            entries.append(entry)
-    return entries
+            entries.append((entry, False))
+    # Single-line fallback rows collide on their first token (e.g.
+    # many 公众号 rows) and alternate preview forms every scroll
+    # scan, firing false wakes. Real session rows carry
+    # sender/preview/time as separate lines; when those exist, drop
+    # single-line rows. A conversation gaining a message gains a
+    # preview line and becomes a normal row again.
+    if any(not single for _, single in entries):
+        entries = [(e, s) for e, s in entries if not s]
+    return [e for e, _ in entries]
 
 
 # --------------------------------------------------------------------------
@@ -327,9 +353,30 @@ def merge_entries(baseline: dict, entries: list[Entry],
     never-seen sender carrying unread. ``initial`` (first full scan)
     only builds the baseline.
     """
+    def _unread_num(v: str) -> int:
+        try:
+            return int(str(v).strip("[]+"))
+        except ValueError:
+            return 0
+
     events = []
     for e in entries:
         prev = baseline.get(e.sender)
+        unread_up = bool(prev) and _unread_num(e.unread) > _unread_num(prev.unread)
+        # Flip-flop: same sender alternates between preview forms
+        # (colliding single-line rows, session row vs another UI
+        # area, truncation variants) on every scroll scan. A
+        # previously-seen preview returning without an unread
+        # increase is UI noise, not a message; keep the baseline
+        # stable instead of flipping it back.
+        if prev is not None and not initial and not unread_up \
+                and e.preview and e.preview in prev.seen_previews \
+                and e.preview != prev.preview:
+            continue
+        seen = list(prev.seen_previews) if prev is not None else []
+        if e.preview and e.preview not in seen:
+            seen.append(e.preview)
+        e.seen_previews = tuple(seen[-64:])
         baseline[e.sender] = e
         if initial or e.preview.strip() in PINNED_MARKERS:
             continue
@@ -341,9 +388,7 @@ def merge_entries(baseline: dict, entries: list[Entry],
             # message arrived after pinning.
             if e.preview or e.unread:
                 events.append(Event(e.sender, e.preview, e.unread, "changed"))
-        elif prev.preview != e.preview or (
-            e.unread and prev.unread != e.unread
-        ):
+        elif prev.preview != e.preview or unread_up:
             events.append(Event(e.sender, e.preview, e.unread, "changed"))
     return events
 

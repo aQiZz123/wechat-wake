@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Unit tests for session extraction / merge (scroll false-positive fix)."""
+import unittest
+
+from atspi_common import Entry, Node, extract_entries, merge_entries
+
+
+def row(name, x=235, y=145, w=240, h=65):
+    return Node(role="list item", name=name,
+                extents={"x": x, "y": y, "width": w, "height": h})
+
+
+class ExtractTest(unittest.TestCase):
+    def test_chat_bubbles_excluded_when_session_rows_exist(self):
+        root = Node(role="frame", children=[
+            row("张三\n你好\n16:02"),
+            # Chat-pane bubble: wide, right side, same sender other form
+            row("张三\n另一形态预览123456789", x=475, y=240, w=578, h=57),
+            row("李四\n在吗\n15:00", y=210),
+        ])
+        ents = extract_entries(root)
+        self.assertEqual([e.sender for e in ents], ["张三", "李四"])
+        self.assertEqual(ents[0].preview, "你好")
+
+    def test_single_line_rows_dropped_when_normal_rows_exist(self):
+        root = Node(role="frame", children=[
+            row("张三\n你好\n16:02"),
+            row("公众号 标题A123456789", y=210),
+            row("公众号 标题B987654321", y=275),
+        ])
+        ents = extract_entries(root)
+        self.assertEqual([e.sender for e in ents], ["张三"])
+
+    def test_single_line_only_rows_ignored(self):
+        root = Node(role="frame", children=[
+            row("公众号 标题A123456789"),
+            row("公众号 标题B987654321", y=210),
+        ])
+        self.assertEqual(extract_entries(root), [])
+
+
+class MergeTest(unittest.TestCase):
+    def test_ab_flip_flop_suppressed(self):
+        base = {}
+        merge_entries(base, [Entry("张三", "形态A123456789")], initial=True)
+        # First change to B fires once (could be real), then A/B/A/B
+        # alternation every scroll scan must not keep firing.
+        ev = merge_entries(base, [Entry("张三", "形态B987654321")])
+        self.assertEqual(len(ev), 1)
+        for form in ("形态A123456789", "形态B987654321",
+                     "形态A123456789", "形态B987654321"):
+            self.assertEqual(merge_entries(base, [Entry("张三", form)]), [])
+
+    def test_multi_form_collision_suppressed(self):
+        # Several single-line rows collide on one sender token
+        # (e.g. 公众号 rows) with many preview forms.
+        base = {}
+        merge_entries(base, [Entry("公众号", "标题A")], initial=True)
+        for form in ("标题B", "标题C", "标题D"):
+            merge_entries(base, [Entry("公众号", form)])
+        for form in ("标题A", "标题B", "标题C", "标题D", "标题A"):
+            self.assertEqual(
+                merge_entries(base, [Entry("公众号", form)]), [])
+        # A genuinely new form still fires.
+        self.assertEqual(
+            len(merge_entries(base, [Entry("公众号", "标题E")])), 1)
+
+    def test_flip_flop_with_unread_increase_fires(self):
+        base = {}
+        merge_entries(base, [Entry("张三", "A", unread="1")], initial=True)
+        merge_entries(base, [Entry("张三", "B", unread="1")])
+        ev = merge_entries(base, [Entry("张三", "A", unread="2")])
+        self.assertEqual(len(ev), 1)
+
+    def test_unread_decrease_no_fire(self):
+        base = {}
+        merge_entries(base, [Entry("张三", "你好", unread="3")], initial=True)
+        self.assertEqual(
+            merge_entries(base, [Entry("张三", "你好", unread="1")]), [])
+        self.assertEqual(
+            merge_entries(base, [Entry("张三", "你好", unread="")]), [])
+
+    def test_real_new_preview_fires(self):
+        base = {}
+        merge_entries(base, [Entry("张三", "旧消息")], initial=True)
+        ev = merge_entries(base, [Entry("张三", "新消息")])
+        self.assertEqual(len(ev), 1)
+        self.assertEqual(ev[0].preview, "新消息")
+
+
+if __name__ == "__main__":
+    unittest.main()

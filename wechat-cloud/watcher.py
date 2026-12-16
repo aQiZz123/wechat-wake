@@ -292,10 +292,10 @@ def scroll_scan(app_pattern: str, baseline: dict, initial: bool = False) -> list
         root, _ = snapshot(app_pattern)
         if root is None:
             break
-        before = len(baseline)
+        # Always scroll all screens: colliding sender tokens mean
+        # baseline size can stay flat while new preview forms (and
+        # real messages) still hide further down.
         events += merge_entries(baseline, extract_entries(root), initial=initial)
-        if len(baseline) == before:
-            break  # reached the bottom, no new senders
     _xdotool("click", "--repeat", "90", "--delay", "10", "4")
     time.sleep(0.4)
     return events

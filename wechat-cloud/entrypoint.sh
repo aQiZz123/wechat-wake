@@ -59,9 +59,15 @@ rm -f "/tmp/.X${DISPLAY#:}-lock" "/tmp/.X11-unix/X${DISPLAY#:}" 2>/dev/null || t
 Xvfb "$DISPLAY" -screen 0 "${RESOLUTION}x24" -nolisten tcp &
 for _ in $(seq 1 50); do xdpyinfo -display "$DISPLAY" >/dev/null 2>&1 && break; sleep 0.2; done
 eval "$(dbus-launch --sh-syntax)"
+# Pin the accessibility bus address: a stray second at-spi bus
+# (e.g. from a docker exec without XDG_RUNTIME_DIR) can hijack
+# org.a11y.Bus discovery, after which a restarted watcher finds
+# an empty bus and never sees WeChat again.
+export AT_SPI_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/at-spi/bus_${DISPLAY#:}"
 cat > /tmp/atspi-env.sh <<EOT
 export DISPLAY=$DISPLAY
 export DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS
+export AT_SPI_BUS_ADDRESS=$AT_SPI_BUS_ADDRESS
 export XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR
 export HOME=$HOME
 export QT_ACCESSIBILITY=1
