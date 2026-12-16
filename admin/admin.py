@@ -28,6 +28,7 @@
 #
 # 生成密码哈希：python3 admin.py --hash-password '你的密码'
 # 初始化账号（install.sh 用）：python3 admin.py --init-accounts N
+import fcntl
 import hashlib
 import hmac
 import http.client
@@ -38,8 +39,11 @@ import secrets
 import select
 import shutil
 import socket
+import platform
 import subprocess
 import sys
+import tarfile
+import tempfile
 import threading
 import time
 import urllib.request
@@ -58,6 +62,33 @@ CLOUD_DIR = os.environ.get("CLOUD_DIR", "/opt/wechat-cloud")
 ACCOUNTS_FILE = os.environ.get(
     "ACCOUNTS_FILE", os.path.join(CLOUD_DIR, "accounts.json"))
 DOCKER_BIN = os.environ.get("DOCKER_BIN", "docker")
+WAKE_DIR = os.environ.get(
+    "WAKE_DIR", os.path.dirname(ADMIN_ENV_FILE) or "/opt/wechat-wake")
+VERSION_FILE = os.environ.get(
+    "VERSION_FILE", os.path.join(WAKE_DIR, "VERSION"))
+UPDATE_STATE_FILE = os.environ.get(
+    "UPDATE_STATE_FILE", os.path.join(WAKE_DIR, "update-state.json"))
+UPDATE_LOCK_FILE = os.environ.get(
+    "UPDATE_LOCK_FILE", os.path.join(WAKE_DIR, "update.lock"))
+REPO_SLUG = "aQiZz123/wechat-wake"
+REPO_URL = "https://github.com/" + REPO_SLUG
+# 国内 raw.githubusercontent.com 常不通，优先 jsdelivr，镜像与官方兜底。
+# 环境变量可覆盖（逗号分隔），主要供测试注入 mock。
+VERSION_URLS = [u for u in os.environ.get("UPDATE_VERSION_URLS", "").split(",")
+                if u.strip()] or [
+    "https://cdn.jsdelivr.net/gh/%s@main/VERSION" % REPO_SLUG,
+    "https://ghproxy.net/https://raw.githubusercontent.com/%s/main/VERSION"
+    % REPO_SLUG,
+    "https://raw.githubusercontent.com/%s/main/VERSION" % REPO_SLUG,
+]
+_TARBALL = REPO_URL + "/archive/refs/heads/main.tar.gz"
+TARBALL_URLS = [u for u in os.environ.get("UPDATE_TARBALL_URLS", "").split(",")
+                if u.strip()] or [
+    _TARBALL,
+    "https://gh-proxy.com/" + _TARBALL,
+    "https://ghproxy.net/" + _TARBALL,
+]
+UPDATE_CHECK_TTL = 6 * 3600
 SESSION_TTL = 12 * 3600
 COOKIE_NAME = "ww_admin"
 BASE_VNC_PORT = 18788
@@ -643,6 +674,367 @@ def fetch_logs(source, account, lines):
         out = "\n".join(cleaned)
     return redact(out)
 
+# ---------------- 版本与热更新 ----------------
+
+_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+
+
+def parse_version(text):
+    m = _VERSION_RE.match(str(text or "").strip())
+    if not m:
+        return None
+    return tuple(int(x) for x in m.groups())
+
+
+def current_version():
+    try:
+        with open(VERSION_FILE, encoding="utf-8") as f:
+            v = f.read().strip()
+        if parse_version(v):
+            return v.lstrip("v")
+    except Exception:
+        pass
+    return ""  # 老部署无 VERSION 文件
+
+
+_update_cache = {"checked_at": 0, "latest": "", "error": ""}
+_update_cache_lock = threading.Lock()
+
+
+def fetch_latest_version():
+    """依次试各镜像拉 VERSION，短超时；全部失败返回 ('', 错误)。"""
+    last_err = ""
+    for url in VERSION_URLS:
+        try:
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "wechat-wake-admin"})
+            with urllib.request.urlopen(req, timeout=6) as r:
+                text = r.read(256).decode("utf-8", "ignore").strip()
+            if parse_version(text):
+                return text.lstrip("v"), ""
+            last_err = "远程版本格式异常"
+        except Exception as e:
+            last_err = str(e)[:120]
+    return "", last_err or "检查失败"
+
+
+def check_update(force=False):
+    """带 6 小时缓存的更新检查；网络失败静默返回 error 字段不抛异常。"""
+    now = time.time()
+    with _update_cache_lock:
+        if not force and now - _update_cache["checked_at"] < UPDATE_CHECK_TTL \
+                and _update_cache["checked_at"]:
+            latest, error = _update_cache["latest"], _update_cache["error"]
+            checked_at = _update_cache["checked_at"]
+        else:
+            latest = error = None
+    if latest is None:
+        latest, error = fetch_latest_version()
+        checked_at = now
+        with _update_cache_lock:
+            _update_cache.update(checked_at=now, latest=latest, error=error)
+    cur = current_version()
+    cur_t, lat_t = parse_version(cur), parse_version(latest)
+    has_update = bool(lat_t and (cur_t is None or lat_t > cur_t))
+    return {
+        "current": cur or "未知/旧版",
+        "latest": latest,
+        "has_update": has_update,
+        "error": error if not latest else "",
+        "checked_at": int(checked_at),
+        "repo_url": REPO_URL,
+        "releases_url": REPO_URL + "/releases",
+        "module_note": "手机模块/平板 App 不热更新：有新版时到 Releases "
+                       "下载通用模块 zip 覆盖刷入、平板 APK 覆盖安装。",
+    }
+
+
+def read_update_state():
+    try:
+        with open(UPDATE_STATE_FILE, encoding="utf-8") as f:
+            state = json.load(f)
+        if isinstance(state, dict):
+            return state
+    except Exception:
+        pass
+    return {"status": "idle", "step": "", "log": [], "error": ""}
+
+
+def write_update_state(state):
+    try:
+        os.makedirs(os.path.dirname(UPDATE_STATE_FILE) or ".", exist_ok=True)
+        tmp = UPDATE_STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False)
+        os.replace(tmp, UPDATE_STATE_FILE)
+    except Exception:
+        pass
+
+
+def update_running():
+    state = read_update_state()
+    if state.get("status") != "running":
+        return False
+    # 状态长时间不更新视为进程已死，避免永久锁死
+    return time.time() - float(state.get("updated_at") or 0) < 1800
+
+
+# 热更新只覆盖程序文件，绝不动微信数据/令牌/密码/accounts.json
+_CLOUD_PROGRAM_FILES = [
+    "Dockerfile", "entrypoint.sh", "watcher.py", "atspi_common.py",
+    "atspi_live.py", "probe.py",
+]
+
+
+def _arch():
+    return "arm64" if platform.machine() in ("aarch64", "arm64") else "amd64"
+
+
+class Updater:
+    """后台热更新执行器（独立进程跑，admin 重启不影响它）。
+
+    流程：下载代码包 -> 备份程序文件与旧镜像 -> 覆盖 -> 重建容器 ->
+    重启信号服务 -> 写 VERSION -> 重启后台。任一步失败自动回滚。
+    测试注入点：UPDATE_TARBALL_URLS=file://...、UPDATE_SKIP_DOCKER=1、
+    UPDATE_SKIP_SYSTEMCTL=1、WAKE_DIR/CLOUD_DIR 指向临时目录。
+    """
+
+    def __init__(self):
+        self.state = {"status": "running", "step": "准备",
+                      "log": [], "error": "",
+                      "started_at": int(time.time()),
+                      "updated_at": time.time()}
+        self.backup_dir = ""
+        self.image_backup = ""
+        self.admin_changed = False
+
+    def log(self, step, msg=""):
+        self.state["step"] = step
+        self.state["updated_at"] = time.time()
+        line = time.strftime("%H:%M:%S") + " " + step + \
+            (("：" + msg) if msg else "")
+        self.state["log"] = (self.state["log"] + [line])[-60:]
+        write_update_state(self.state)
+
+    def fail(self, msg):
+        self.state["status"] = "failed"
+        self.state["error"] = msg
+        self.state["updated_at"] = time.time()
+        write_update_state(self.state)
+
+    def done(self, version):
+        self.state["status"] = "done"
+        self.state["step"] = "更新完成"
+        self.state["version"] = version
+        self.state["updated_at"] = time.time()
+        self.state["log"] = (self.state["log"] +
+                             ["更新完成，版本 " + version])[-60:]
+        write_update_state(self.state)
+
+    def download(self, dest):
+        last_err = ""
+        for url in TARBALL_URLS:
+            self.log("下载最新代码包", url.split("/")[2] if "://" in url
+                     else url)
+            try:
+                if url.startswith("file://"):
+                    shutil.copyfile(url[len("file://"):], dest)
+                else:
+                    req = urllib.request.Request(
+                        url, headers={"User-Agent": "wechat-wake-admin"})
+                    with urllib.request.urlopen(req, timeout=120) as r, \
+                            open(dest, "wb") as f:
+                        shutil.copyfileobj(r, f)
+                if os.path.getsize(dest) > 1024:
+                    return
+                last_err = "下载包过小"
+            except Exception as e:
+                last_err = str(e)[:160]
+        raise RuntimeError("代码包下载失败：" + last_err)
+
+    def extract(self, tarball, dest):
+        with tarfile.open(tarball, "r:gz") as tf:
+            for member in tf.getmembers():
+                name = member.name
+                if name.startswith("/") or ".." in name.split("/"):
+                    raise RuntimeError("代码包含不安全路径，已中止")
+            tf.extractall(dest)
+        for root, _dirs, files in os.walk(dest):
+            if os.path.isfile(os.path.join(root, "admin", "admin.py")) \
+                    and os.path.isfile(os.path.join(root, "VERSION")):
+                return root
+        raise RuntimeError("代码包结构异常（缺 admin/admin.py 或 VERSION）")
+
+    def program_files(self):
+        """[(源相对路径, 目标绝对路径)]，源相对代码包根。"""
+        pairs = [
+            ("admin/admin.py", os.path.join(WAKE_DIR, "admin.py")),
+            ("bin/wake-server-linux-" + _arch(),
+             os.path.join(WAKE_DIR, "wake-server")),
+            ("VERSION", VERSION_FILE),
+        ]
+        for name in _CLOUD_PROGRAM_FILES:
+            pairs.append(("wechat-cloud/" + name,
+                          os.path.join(CLOUD_DIR, name)))
+        return pairs
+
+    def backup(self):
+        ts = time.strftime("%Y%m%d%H%M%S")
+        self.backup_dir = os.path.join(WAKE_DIR, "backup-" + ts)
+        for _rel, target in self.program_files():
+            if os.path.isfile(target):
+                dst = os.path.join(self.backup_dir,
+                                   os.path.relpath(target, "/"))
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(target, dst)
+        if os.environ.get("UPDATE_SKIP_DOCKER") != "1":
+            tag = "wechat-cloud:backup-" + ts
+            rc, _out = run_cmd([DOCKER_BIN, "tag", "wechat-cloud:latest",
+                                tag], timeout=30)
+            if rc == 0:
+                self.image_backup = tag
+
+    def rollback(self):
+        self.log("回滚", "恢复备份程序文件")
+        try:
+            for _rel, target in self.program_files():
+                src = os.path.join(self.backup_dir,
+                                   os.path.relpath(target, "/"))
+                if os.path.isfile(src):
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    shutil.copy2(src, target)
+            if self.image_backup:
+                run_cmd([DOCKER_BIN, "tag", self.image_backup,
+                         "wechat-cloud:latest"], timeout=30)
+            if os.environ.get("UPDATE_SKIP_DOCKER") != "1":
+                compose = compose_cmd()
+                if compose:
+                    run_cmd(compose + ["up", "-d"], timeout=600,
+                            cwd=CLOUD_DIR)
+            self.restart_services()
+        except Exception as e:
+            self.log("回滚异常", str(e)[:160])
+
+    def restart_services(self, admin=True):
+        if os.environ.get("UPDATE_SKIP_SYSTEMCTL") == "1":
+            return
+        run_cmd(["systemctl", "restart", "wechat-wake"], timeout=60)
+        if admin:
+            run_cmd(["systemctl", "restart", "wechat-wake-admin"],
+                    timeout=60)
+
+    def run(self):
+        lock_fd = None
+        try:
+            os.makedirs(WAKE_DIR, exist_ok=True)
+            lock_fd = os.open(UPDATE_LOCK_FILE,
+                              os.O_WRONLY | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                self.fail("已有更新正在进行")
+                return 1
+            write_update_state(self.state)
+            with tempfile.TemporaryDirectory(prefix="ww-update-") as tmp:
+                tarball = os.path.join(tmp, "repo.tar.gz")
+                self.download(tarball)
+                self.log("解压校验代码包")
+                src_root = self.extract(tarball, os.path.join(tmp, "src"))
+                with open(os.path.join(src_root, "VERSION"),
+                          encoding="utf-8") as f:
+                    new_version = f.read().strip().lstrip("v")
+                if not parse_version(new_version):
+                    raise RuntimeError("代码包 VERSION 格式异常")
+                pairs = self.program_files()
+                for rel, _target in pairs:
+                    if not os.path.isfile(os.path.join(src_root, rel)):
+                        raise RuntimeError("代码包缺文件：" + rel)
+                # 新 admin.py 先做语法校验，坏包不覆盖
+                rc, out = run_cmd(
+                    [sys.executable, "-m", "py_compile",
+                     os.path.join(src_root, "admin", "admin.py")],
+                    timeout=30)
+                if rc != 0:
+                    raise RuntimeError("新版后台语法校验失败：" +
+                                       out.strip()[-200:])
+                self.log("备份当前程序文件")
+                self.backup()
+                try:
+                    self.log("覆盖程序文件", "目标版本 " + new_version)
+                    for rel, target in pairs:
+                        os.makedirs(os.path.dirname(target), exist_ok=True)
+                        tmp_target = target + ".update-tmp"
+                        shutil.copy2(os.path.join(src_root, rel), tmp_target)
+                        if target.endswith(("wake-server", "entrypoint.sh",
+                                            "admin.py")):
+                            os.chmod(tmp_target, 0o755)
+                        os.replace(tmp_target, target)
+                    self.admin_changed = True
+                    if os.environ.get("UPDATE_SKIP_DOCKER") != "1":
+                        self.log("重建微信容器镜像并重启账号容器",
+                                 "期间唤醒暂停，更新后可能需要重新扫码")
+                        compose = compose_cmd()
+                        if not compose:
+                            raise RuntimeError("未找到 Docker Compose")
+                        rc, out = run_cmd(
+                            compose + ["up", "-d", "--build"],
+                            timeout=1200, cwd=CLOUD_DIR)
+                        if rc != 0:
+                            raise RuntimeError("容器重建失败：" +
+                                               redact(out.strip()[-400:]))
+                    self.log("重启信号服务与后台")
+                    self.restart_services(admin=False)
+                    if os.environ.get("UPDATE_SKIP_SYSTEMCTL") != "1":
+                        health = wake_health()
+                        if not health:
+                            raise RuntimeError("信号服务重启后无响应")
+                except Exception:
+                    self.rollback()
+                    raise
+                self.done(new_version)
+                # 后台最后重启（本进程独立于后台，不受影响）
+                self.restart_services(admin=True)
+                return 0
+        except Exception as e:
+            self.fail(redact(str(e))[:500])
+            return 1
+        finally:
+            if lock_fd is not None:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    os.close(lock_fd)
+                except Exception:
+                    pass
+
+
+def start_update():
+    """以独立进程启动热更新（systemd-run 优先，nohup 兜底）。"""
+    if update_running():
+        return False, "已有更新正在进行，请等它完成"
+    admin_path = os.path.abspath(__file__)
+    cmd = [sys.executable, admin_path, "--run-update"]
+    if shutil.which("systemd-run") and \
+            os.environ.get("UPDATE_SKIP_SYSTEMCTL") != "1":
+        unit = "wechat-wake-update-" + time.strftime("%H%M%S")
+        rc, out = run_cmd(
+            ["systemd-run", "--unit=" + unit, "--collect",
+             "--property=EnvironmentFile=" + ADMIN_ENV_FILE] + cmd,
+            timeout=15)
+        if rc == 0:
+            return True, ""
+        sys.stderr.write("systemd-run 启动更新失败，改用 nohup: %s\n" % out)
+    try:
+        log_path = os.path.join(WAKE_DIR, "update.log")
+        with open(log_path, "ab") as logf:
+            subprocess.Popen(cmd, stdout=logf, stderr=logf,
+                             stdin=subprocess.DEVNULL,
+                             start_new_session=True,
+                             env=dict(os.environ))
+        return True, ""
+    except Exception as e:
+        return False, "更新进程启动失败：" + str(e)[:160]
+
+
 # ---------------- 页面 ----------------
 
 PAGE = """<!DOCTYPE html>
@@ -718,6 +1110,22 @@ iframe{width:100%;height:620px;border:1px solid #dde3e9;border-radius:10px;backg
   http://127.0.0.1:18790）填下面两项，保存自动重连：</p>
   <p>服务器地址：<code id="setupUrl">加载中…</code></p>
   <p>令牌：<code id="setupToken">加载中…</code></p></div>
+ <div class="card" id="updateCard"><h2>版本与更新</h2>
+  <p id="updateBanner" style="display:none;background:#fff7e6;border:1px solid #f0c36d;
+   border-radius:10px;padding:12px"></p>
+  <p class="muted">当前版本：<b id="curVersion">加载中…</b> ·
+   最新版本：<b id="latestVersion">-</b>
+   <span id="updateChecked"></span></p>
+  <p class="muted">热更新会下载最新代码、备份后覆盖程序文件、重建微信容器
+   并重启服务，微信数据/令牌/密码保留；<b>更新后微信可能掉登录，需要重新扫码</b>。
+   手机模块/平板 App 不热更新，有新版到 Releases 下载覆盖安装。</p>
+  <div class="row">
+   <button class="ghost" onclick="checkUpdate(true)">检查更新</button>
+   <button id="updateBtn" onclick="startUpdate()">立即更新</button>
+   <a id="releasesLink" href="#" target="_blank" rel="noopener">
+    <button class="ghost" type="button">更新说明 / Releases</button></a>
+  </div>
+  <pre id="updateLog" style="display:none;margin-top:12px"></pre></div>
  <div class="card"><h2>修改后台密码</h2>
   <p class="muted">改完所有设备都要用新密码重新登录。忘记当前密码时，
   在服务器上重跑一键命令并带 RESET_ADMIN_PASSWORD=1 重置。</p>
@@ -859,7 +1267,52 @@ async function loadSetup(){try{const r=await api('/api/setup-info');const d=awai
  document.getElementById('setupUrl').textContent=d.server_url||'（未知）';
  document.getElementById('setupToken').textContent=d.token||'（读取失败，服务器上 cat /opt/wechat-wake/wake.env）';
  }catch(e){}}
-async function init(){await refresh();loadVnc();loadSetup()}
+let updatePoll=null;
+async function checkUpdate(force){
+ try{const r=await api('/api/update/check'+(force?'?force=1':''),{});
+  const d=await r.json();
+  document.getElementById('curVersion').textContent=d.current||'-';
+  document.getElementById('latestVersion').textContent=
+   d.latest||(d.error?'检查失败':'-');
+  document.getElementById('updateChecked').textContent=d.checked_at?
+   '（上次检查 '+new Date(d.checked_at*1000).toLocaleString()+'）':'';
+  document.getElementById('releasesLink').href=d.releases_url||'#';
+  const banner=document.getElementById('updateBanner');
+  if(d.has_update){banner.style.display='block';
+   banner.innerHTML='🔔 有新版本 <b>'+esc(d.latest)+'</b>（当前 '+
+    esc(d.current)+'），点「立即更新」热更新，或先看更新说明。';
+   document.getElementById('updateBtn').textContent='立即更新到 '+d.latest;
+  }else{banner.style.display='none';
+   document.getElementById('updateBtn').textContent='立即更新（重新部署最新版）'}
+ }catch(e){}}
+async function pollUpdate(){
+ try{const r=await api('/api/update/status',{});const d=await r.json();
+  const log=document.getElementById('updateLog');
+  const lines=(d.log||[]).join('\n');
+  if(lines||d.status==='running'){log.style.display='block';
+   log.textContent=lines+(d.error?'\n错误：'+d.error:'')}
+  document.getElementById('updateBtn').disabled=(d.status==='running');
+  if(d.status==='running'){
+   if(!updatePoll)updatePoll=setInterval(pollUpdate,3000);
+  }else{
+   if(updatePoll){clearInterval(updatePoll);updatePoll=null}
+   if(d.status==='done'){checkUpdate(true);refresh();
+    alert('更新完成（版本 '+(d.version||'')+'）。如微信掉登录，请在上方扫码页重新扫码。')}
+   if(d.status==='failed')alert('更新失败，已自动回滚：'+(d.error||'未知错误'));
+  }
+ }catch(e){/* 后台重启中，继续轮询等它回来 */
+  if(!updatePoll)updatePoll=setInterval(pollUpdate,3000)}}
+async function startUpdate(){
+ if(!confirm('开始热更新？\\n\\n会重建微信容器并重启服务，期间唤醒暂停；'+
+  '更新后微信可能掉登录，需要重新扫码。失败会自动回滚。'))return;
+ const r=await api('/api/update/start',{method:'POST',
+  headers:{'Content-Type':'application/json'},body:'{}'});
+ const d=await r.json().catch(()=>({}));
+ if(!d.ok){alert('无法开始更新：'+(d.error||r.status));return}
+ document.getElementById('updateLog').style.display='block';
+ document.getElementById('updateLog').textContent='更新已启动，正在执行…';
+ pollUpdate()}
+async function init(){await refresh();loadVnc();loadSetup();checkUpdate(false);pollUpdate()}
 (async()=>{const r=await fetch('/api/status');
  if(r.ok){showApp();init()}else showLogin()})();
 </script></body></html>"""
@@ -945,6 +1398,15 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/setup-info":
             if self.require_auth():
                 self.handle_setup_info()
+        elif path == "/api/update/check":
+            if self.require_auth():
+                force = (parse_qs(parsed.query).get("force") or ["0"])[0] == "1"
+                self.send_json(200, check_update(force=force))
+        elif path == "/api/update/status":
+            if self.require_auth():
+                state = read_update_state()
+                state["current"] = current_version() or "未知/旧版"
+                self.send_json(200, state)
         elif path == "/download/module":
             if self.require_auth():
                 self.handle_download()
@@ -967,6 +1429,12 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/change-password":
             if self.require_auth():
                 self.handle_change_password()
+        elif path == "/api/update/start":
+            if self.require_auth():
+                self.read_json()  # 不接受任何用户参数，防注入
+                ok, err = start_update()
+                self.send_json(200 if ok else 409,
+                               {"ok": ok, "error": err})
         elif path == "/api/accounts":
             if self.require_auth():
                 self.handle_add_account()
@@ -1355,6 +1823,9 @@ def main():
     if len(sys.argv) >= 3 and sys.argv[1] == "--hash-password":
         print(hash_password(sys.argv[2]))
         return
+    if len(sys.argv) >= 2 and sys.argv[1] == "--run-update":
+        # 热更新执行器：由后台以独立进程启动，后台重启不影响它
+        sys.exit(Updater().run())
     if len(sys.argv) >= 3 and sys.argv[1] == "--init-accounts":
         # install.sh 用：确保 N 个账号记录+目录+relay.env+compose
         try:

@@ -297,6 +297,11 @@ log "Magisk 模块已生成：$MODULE_ZIP"
 log "部署 Web 后台到 $WAKE_DIR/admin.py（端口 $ADMIN_PORT）…"
 command -v python3 >/dev/null 2>&1 || die "Web 后台需要 python3，请安装后重跑"
 install -m 755 "$SCRIPT_DIR/admin/admin.py" "$WAKE_DIR/admin.py"
+# 版本标识：后台显示当前版本并据此检查/热更新
+if [ -f "$SCRIPT_DIR/VERSION" ]; then
+  install -m 644 "$SCRIPT_DIR/VERSION" "$WAKE_DIR/VERSION"
+  log "当前版本：$(cat "$WAKE_DIR/VERSION")（后台「版本与更新」可检查/热更新）"
+fi
 ADMIN_ENV="$WAKE_DIR/admin.env"
 ADMIN_PASSWORD=""
 if [ -f "$ADMIN_ENV" ] && grep -q '^ADMIN_PASSWORD_HASH=pbkdf2' "$ADMIN_ENV" \
