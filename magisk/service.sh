@@ -10,7 +10,18 @@ chmod 755 "$MODDIR/bin/wake-client"
 # 失败不阻塞守护进程。
 if [ -f "$MODDIR/helper.apk" ]; then
     if ! pm path com.aqizzz.wechatwake.helper >/dev/null 2>&1; then
-        pm install -r "$MODDIR/helper.apk" >/dev/null 2>&1
+        # 开机时 pm 可能未就绪, 静默安装会失败: 重试最多 5 次
+        i=0
+        while [ $i -lt 5 ]; do
+            if pm install -r "$MODDIR/helper.apk" >> /data/local/tmp/wechat-wake.log 2>&1; then
+                break
+            fi
+            i=$((i + 1))
+            sleep 10
+        done
+        # 新装应用处于 stopped 状态收不到广播: 启动一次说明页解除
+        # (仅首次安装时弹一次, 之后开机不再启动)
+        am start -n com.aqizzz.wechatwake.helper/.MainActivity >/dev/null 2>&1
     fi
     pm grant com.aqizzz.wechatwake.helper android.permission.POST_NOTIFICATIONS >/dev/null 2>&1
 fi

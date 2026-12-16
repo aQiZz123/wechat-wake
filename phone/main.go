@@ -352,7 +352,10 @@ func notifyLogin(event, data string) {
 	// 优先经模块内嵌的通知助手 APK 发高优先级通知 (cmd notification 的
 	// shell_cmd 通道在小米等系统上被压制, 不横幅也不进通知栏)。
 	// 参数走 exec 数组, 中文/空格不经 shell 拼接。
-	if run("am", "broadcast", "-a", "com.aqizzz.wechatwake.NOTIFY",
+	// -f 268435488 = FLAG_INCLUDE_STOPPED_PACKAGES(0x20, 新装助手未启动过
+	// 处于 stopped 状态, 不加收不到广播) | FLAG_RECEIVER_FOREGROUND(0x10000000)
+	if run("am", "broadcast", "-f", "268435488",
+		"-a", "com.aqizzz.wechatwake.NOTIFY",
 		"--es", "title", title, "--es", "text", text,
 		"-n", "com.aqizzz.wechatwake.helper/.NotifyReceiver") {
 		return
