@@ -14,9 +14,9 @@ Secrets come from environment variables only:
     WXPUSHER_CLICK_URL default weixin://  (tap notification -> open WeChat)
     LOGIN_ALERT_AFTER_SEC 曾登录后会话行持续为 0 达此秒数判定掉线并
                        提醒手机 (默认 180; 0 = 关闭掉线提醒)
-    SCROLL_INTERVAL_SEC 定期滚动会话列表逐屏读取的间隔 (默认 30; 0 = 关闭)。
-                       置顶会话占满可见区时, 非置顶新消息在列表下方,
-                       不滚动读不到
+    SCROLL_INTERVAL_SEC 定期滚动会话列表逐屏读取的间隔 (默认 0 = 关闭,
+                       不定时滚动)。默认靠未读角标触发+双击导航图标
+                       定位可见区外的新消息; 设正数 (如 30) 恢复滚动兜底
     BADGE_WATCH        左侧导航未读角标监测 (默认 1; 0 = 关闭)。角标在
                        AT-SPI 里只是无文本 filler, 改用 X11 数角标区域
                        红色像素; 角标出现/变大立即抓会话差分, 不等轮询
@@ -418,16 +418,16 @@ def main() -> int:
     baseline: dict = {}
     merge_entries(baseline, prev_entries, initial=True)
     try:
-        scroll_interval = float(os.environ.get("SCROLL_INTERVAL_SEC", "30"))
+        scroll_interval = float(os.environ.get("SCROLL_INTERVAL_SEC", "0"))
     except ValueError:
-        scroll_interval = 30.0
+        scroll_interval = 0.0
     if scroll_interval > 0 and prev_entries:
         try:
             scroll_scan(args.app, baseline, initial=True)
             print(f"滚动全量基线：合并后 {len(baseline)} 个会话。", flush=True)
         except Exception as exc:
             print(f"滚动基线失败（不影响正常监听）: {exc}", file=sys.stderr, flush=True)
-    # 登录后首次见到会话行立即滚动扫描+最大化窗口, 不等满一个间隔
+    # 滚动兜底开启时: 登录后首次见到会话行立即滚动扫描, 不等满一个间隔
     last_scroll = time.monotonic() if prev_entries else 0.0
     _aid, _aname = account_info()
     print(f"基线[{_aname or _aid or 'default'}]：识别到 "
@@ -525,6 +525,9 @@ def main() -> int:
                 if root2 is not None:
                     events += merge_entries(
                         baseline, extract_entries(root2))
+                if not events:
+                    print("双击定位后仍无差分事件（不做全量滚动）。",
+                          flush=True)
                 # Restore list to top for the regular poll/scroll.
                 center = session_list_center(root)
                 if center:
