@@ -4,3 +4,4 @@ version=v2.2.6
 versionCode=226
 author=Aqi
 description=连接自建服务器信号唤醒微信弹原生通知，不保活、不经第三方推送。KernelSU 在模块设置页填服务器地址，Magisk 打开 http://127.0.0.1:18790 配置。
+updateJson=https://raw.githubusercontent.com/aQiZz123/wechat-wake/main/update.json
