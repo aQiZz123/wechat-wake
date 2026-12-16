@@ -487,7 +487,13 @@ def main() -> int:
                 if prev_red is not None and abs(red - prev_red) >= 2:
                     print(f"角标像素 {prev_red} -> {red}"
                           f"（{red - prev_red:+d}）。", flush=True)
-                if reason:
+                if reason == "disappear":
+                    # Badge gone = already read on the phone: update
+                    # baseline only, no diff / double-click / push.
+                    print(f"角标消失（已读），不推送"
+                          f"（红色像素 {prev_red} -> {red}）。",
+                          flush=True)
+                elif reason:
                     badge_triggered = True
                     badge_reason = reason
                     print(f"角标变化触发差分（原因 {reason}，"

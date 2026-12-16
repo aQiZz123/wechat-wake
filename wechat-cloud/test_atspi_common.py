@@ -120,8 +120,11 @@ class BadgeTest(unittest.TestCase):
         self.assertEqual(m.update(123, 5.0), "grow")   # any change >= 2
         self.assertEqual(m.update(121, 8.0), "shrink") # shrink >= 2 too
         self.assertEqual(m.update(120, 9.5), None)     # -1 noise after cooldown base
-        self.assertEqual(m.update(0, 11.0), "shrink")  # badge gone
-        self.assertEqual(m.update(120, 14.0), "appear")
+        self.assertEqual(m.update(0, 11.0), "disappear")  # read: no push
+        self.assertEqual(m.update(141, 14.0), "appear")
+        self.assertEqual(m.update(130, 17.0), "shrink")   # still present
+        self.assertEqual(m.update(19, 20.0), "disappear") # below PRESENT_MIN
+        self.assertIsNone(m.update(0, 23.0))
 
     def test_badge_monitor_cooldown(self):
         m = BadgeMonitor()

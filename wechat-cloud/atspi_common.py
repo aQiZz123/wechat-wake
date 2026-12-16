@@ -464,10 +464,13 @@ class BadgeMonitor:
     - "grow":   red px grew >= CHANGE_MIN while present (digit shape
                 changes like 2 -> 3 alter red area by only a few px,
                 so the threshold is deliberately small)
-    - "shrink": red px shrank >= CHANGE_MIN (read elsewhere, or a new
-                message whose digit shape has less red area, e.g.
-                9 -> 10). Caller diff-checks immediately and, if no
-                events, double-click locates like grow.
+    - "shrink": red px shrank >= CHANGE_MIN but badge still present
+                (a new message whose digit shape has less red area,
+                e.g. 9 -> 10). Caller diff-checks immediately and,
+                if no events, double-click locates like grow.
+    - "disappear": badge present -> absent (red px below PRESENT_MIN,
+                typically 0): already read on the phone. Caller only
+                logs it; no diff, no double-click, no push.
     First sample is baseline, never fires. A short cooldown after
     firing coalesces badge animation frames into one trigger.
     """
@@ -486,9 +489,13 @@ class BadgeMonitor:
             return None
         if prev < self.PRESENT_MIN <= red:
             reason = "appear"
+        elif prev >= self.PRESENT_MIN > red:
+            # Badge gone (read on phone): report but never push, and
+            # don't consume the trigger cooldown.
+            return "disappear"
         elif red >= self.PRESENT_MIN and red - prev >= self.CHANGE_MIN:
             reason = "grow"
-        elif prev >= self.PRESENT_MIN and prev - red >= self.CHANGE_MIN:
+        elif red >= self.PRESENT_MIN and prev - red >= self.CHANGE_MIN:
             reason = "shrink"
         else:
             return None
