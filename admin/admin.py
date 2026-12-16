@@ -1288,9 +1288,9 @@ async function checkUpdate(force){
 async function pollUpdate(){
  try{const r=await api('/api/update/status',{});const d=await r.json();
   const log=document.getElementById('updateLog');
-  const lines=(d.log||[]).join('\n');
+  const lines=(d.log||[]).join('\\n');
   if(lines||d.status==='running'){log.style.display='block';
-   log.textContent=lines+(d.error?'\n错误：'+d.error:'')}
+   log.textContent=lines+(d.error?'\\n错误：'+d.error:'')}
   document.getElementById('updateBtn').disabled=(d.status==='running');
   if(d.status==='running'){
    if(!updatePoll)updatePoll=setInterval(pollUpdate,3000);
