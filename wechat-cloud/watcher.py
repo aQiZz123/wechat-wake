@@ -43,6 +43,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from datetime import datetime
 
 from atspi_common import (BadgeMonitor, Debouncer, Event,
                           ReadSyncSuppressor, collect_texts,
@@ -52,6 +53,19 @@ from atspi_live import AtspiUnavailable, snapshot
 
 WXPUSHER_URL = "https://wxpusher.zjiecode.com/api/send/message/simple-push"
 RELAY_ENV_FILE = "/run/secrets/relay.env"
+
+
+def log(*args, file=None, flush=True):
+    """Timestamped log line: [HH:MM:SS.mmm] <original text>.
+
+    Prefix only, so existing substring-based redaction in the web
+    admin (e.g. looking for 检测到变化) keeps working."""
+    ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+    print(f"[{ts}]", *args, file=file, flush=flush)
+
+
+def _ms(t0: float) -> int:
+    return int((time.monotonic() - t0) * 1000)
 
 
 def account_info() -> tuple[str, str]:
@@ -93,7 +107,7 @@ def push_events(events: list[Event], dry_run: bool = False) -> None:
     spt = os.environ.get("WXPUSHER_SPT", "").strip()
 
     if dry_run or (not relay_url and not spt):
-        print(f"[dry-run] {title}\n{body}", flush=True)
+        log(f"[dry-run] {title}\n{body}", flush=True)
         return
     if relay_url:
         headers = {}
@@ -130,10 +144,11 @@ def push_events(events: list[Event], dry_run: bool = False) -> None:
             ],
         }
         try:
+            _t0 = time.monotonic()
             status, resp = post_json(relay_url, payload, headers)
-            print(f"[relay] HTTP {status} {resp}", flush=True)
+            log(f"[relay] HTTP {status} {resp}（耗时 {_ms(_t0)}ms）", flush=True)
         except Exception as exc:  # keep watching; next event retries naturally
-            print(f"[relay] 推送失败: {exc}", file=sys.stderr, flush=True)
+            log(f"[relay] 推送失败: {exc}", file=sys.stderr, flush=True)
     if spt:
         payload = {
             "content": body,
@@ -144,9 +159,9 @@ def push_events(events: list[Event], dry_run: bool = False) -> None:
         }
         try:
             status, resp = post_json(WXPUSHER_URL, payload)
-            print(f"[wxpusher] HTTP {status} {resp}", flush=True)
+            log(f"[wxpusher] HTTP {status} {resp}", flush=True)
         except Exception as exc:
-            print(f"[wxpusher] 推送失败: {exc}", file=sys.stderr, flush=True)
+            log(f"[wxpusher] 推送失败: {exc}", file=sys.stderr, flush=True)
 
 
 CALL_KEYWORDS = ("语音通话", "视频通话", "邀请你进行", "正在呼叫", "Voice Call", "Video Call")
@@ -205,7 +220,7 @@ def push_login_event(event_type: str, dry_run: bool = False) -> None:
         text = f"账号「{label}」已重新登录，新消息唤醒恢复正常。"
     relay_url = os.environ.get("RELAY_URL", "").strip()
     if dry_run or not relay_url:
-        print(f"[dry-run] {event_type} {title} {text}", flush=True)
+        log(f"[dry-run] {event_type} {title} {text}", flush=True)
         return
     headers = {}
     token = os.environ.get("RELAY_TOKEN", "").strip()
@@ -221,10 +236,11 @@ def push_login_event(event_type: str, dry_run: bool = False) -> None:
         "text": text[:256],
     }
     try:
+        _t0 = time.monotonic()
         status, resp = post_json(relay_url, payload, headers)
-        print(f"[relay] {event_type} HTTP {status} {resp}", flush=True)
+        log(f"[relay] {event_type} HTTP {status} {resp}（耗时 {_ms(_t0)}ms）", flush=True)
     except Exception as exc:
-        print(f"[relay] {event_type} 推送失败: {exc}",
+        log(f"[relay] {event_type} 推送失败: {exc}",
               file=sys.stderr, flush=True)
 
 
@@ -324,7 +340,7 @@ class BadgeCapture:
                 ctypes.c_void_p(self._display))
             self.ok = True
         except Exception as exc:
-            print(f"角标监测不可用（不影响正常监听）: {exc}",
+            log(f"角标监测不可用（不影响正常监听）: {exc}",
                   file=sys.stderr, flush=True)
 
     def red_pixels(self, region) -> int | None:
@@ -410,10 +426,10 @@ def main() -> int:
     try:
         root, app_names = snapshot(args.app)
     except AtspiUnavailable as exc:
-        print("错误:", exc, file=sys.stderr)
+        log("错误:", exc, file=sys.stderr)
         return 2
     if root is None:
-        print(f"没找到微信应用（总线上只有 {app_names}）。"
+        log(f"没找到微信应用（总线上只有 {app_names}）。"
               "请先跑 probe.py 按提示排查。", file=sys.stderr)
         return 3
 
@@ -428,22 +444,22 @@ def main() -> int:
     if scroll_interval > 0 and prev_entries:
         try:
             scroll_scan(args.app, baseline, initial=True)
-            print(f"滚动全量基线：合并后 {len(baseline)} 个会话。", flush=True)
+            log(f"滚动全量基线：合并后 {len(baseline)} 个会话。", flush=True)
         except Exception as exc:
-            print(f"滚动基线失败（不影响正常监听）: {exc}", file=sys.stderr, flush=True)
+            log(f"滚动基线失败（不影响正常监听）: {exc}", file=sys.stderr, flush=True)
     # 滚动兜底开启时: 登录后首次见到会话行立即滚动扫描, 不等满一个间隔
     last_scroll = time.monotonic() if prev_entries else 0.0
     _aid, _aname = account_info()
-    print(f"基线[{_aname or _aid or 'default'}]：识别到 "
+    log(f"基线[{_aname or _aid or 'default'}]：识别到 "
           f"{len(prev_entries)} 条会话行，{len(prev_texts)} 条文本。",
           flush=True)
     for e in prev_entries[:20]:
-        print(f"  {e.sender} | {e.preview} | 未读={e.unread} 时间={e.time}",
+        log(f"  {e.sender} | {e.preview} | 未读={e.unread} 时间={e.time}",
               flush=True)
     if args.once:
         return 0
     if not prev_entries:
-        print("警告：没识别出会话行，将退化为“新文本出现”弱信号模式。"
+        log("警告：没识别出会话行，将退化为“新文本出现”弱信号模式。"
               "建议先看 probe.py 的判定。", flush=True)
 
     try:
@@ -469,19 +485,25 @@ def main() -> int:
         red = badge_capture.red_pixels(nav["badge"])
         if red is not None:
             badge_monitor.update(red)
-            print(f"角标监测基线：红色像素 {red}，导航中心 {nav['center']}。",
+            log(f"角标监测基线：红色像素 {red}，导航中心 {nav['center']}。",
                   flush=True)
     debouncer = Debouncer(quiet=args.quiet)
+    debounce_since: float | None = None
+    badge_trigger_at: float | None = None
     last_db_sig = db_signature(args.db_glob)
     last_poll = time.monotonic()
-    print("监听中…（Ctrl-C 退出）", flush=True)
+    log("监听中…（Ctrl-C 退出）", flush=True)
     while True:
         time.sleep(0.5)
         now = time.monotonic()
         if debouncer.ready(now):
             pending = debouncer.flush()
+            if debounce_since is not None:
+                log(f"[耗时] 防抖等待 {int((now - debounce_since) * 1000)}ms"
+                    f"（{len(pending)} 条）。", flush=True)
+                debounce_since = None
             if read_suppressor.active(now):
-                print("角标消失后抑制已读同步变化"
+                log("角标消失后抑制已读同步变化"
                       f"（丢弃 {len(pending)} 条待推送）。", flush=True)
             else:
                 push_events(pending, dry_run=args.dry_run)
@@ -500,7 +522,7 @@ def main() -> int:
                 prev_red = badge_monitor.prev
                 reason = badge_monitor.update(red, now)
                 if prev_red is not None and abs(red - prev_red) >= 2:
-                    print(f"角标像素 {prev_red} -> {red}"
+                    log(f"角标像素 {prev_red} -> {red}"
                           f"（{red - prev_red:+d}）。", flush=True)
                 if reason == "disappear":
                     # Badge gone = already read on the phone: no diff
@@ -508,7 +530,7 @@ def main() -> int:
                     # state sync diff the poll would otherwise relay
                     # seconds later.
                     read_suppressor.start(now)
-                    print(f"角标消失（已读），不推送"
+                    log(f"角标消失（已读），不推送"
                           f"（红色像素 {prev_red} -> {red}）。",
                           flush=True)
                 elif reason:
@@ -517,20 +539,23 @@ def main() -> int:
                         read_suppressor.clear()
                     badge_triggered = True
                     badge_reason = reason
-                    print(f"角标变化触发差分（原因 {reason}，"
+                    badge_trigger_at = now
+                    log(f"角标变化触发差分（原因 {reason}，"
                           f"红色像素 {prev_red} -> {red}）。", flush=True)
         # Poll on interval, or immediately when the message DB changed.
         if not db_changed and not badge_triggered \
                 and now - last_poll < args.interval:
             continue
         last_poll = now
+        _diff_t0 = time.monotonic()
+        _was_badge = badge_triggered
         try:
             root, _ = snapshot(args.app)
         except AtspiUnavailable as exc:
-            print(f"抓取失败: {exc}", file=sys.stderr, flush=True)
+            log(f"抓取失败: {exc}", file=sys.stderr, flush=True)
             continue
         if root is None:
-            print("微信应用从无障碍总线消失（可能重启中），等待…", flush=True)
+            log("微信应用从无障碍总线消失（可能重启中），等待…", flush=True)
             ev = login_monitor.update(now, 0)
             if ev:
                 push_login_event(ev, dry_run=args.dry_run)
@@ -554,8 +579,9 @@ def main() -> int:
                 # a read elsewhere; diff with no events broadcasts
                 # nothing. This may open the conversation and sync
                 # read state.
-                print("角标变化但可见区无差分，双击导航图标定位未读会话。",
+                log("角标变化但可见区无差分，双击导航图标定位未读会话。",
                       flush=True)
+                _dbl_t0 = time.monotonic()
                 double_click_nav(nav["center"])
                 time.sleep(0.8)
                 try:
@@ -565,8 +591,9 @@ def main() -> int:
                 if root2 is not None:
                     events += merge_entries(
                         baseline, extract_entries(root2))
+                log(f"[耗时] 双击定位+再差分 {_ms(_dbl_t0)}ms。", flush=True)
                 if not events:
-                    print("双击定位后仍无差分事件（不做全量滚动）。",
+                    log("双击定位后仍无差分事件（不做全量滚动）。",
                           flush=True)
                 # Restore list to top for the regular poll/scroll.
                 center = session_list_center(root)
@@ -580,30 +607,41 @@ def main() -> int:
                 try:
                     events += scroll_scan(args.app, baseline)
                 except Exception as exc:
-                    print(f"滚动扫描失败: {exc}", file=sys.stderr, flush=True)
+                    log(f"滚动扫描失败: {exc}", file=sys.stderr, flush=True)
         else:
             texts = collect_texts(root)
             new_texts = diff_texts(prev_texts, texts)
             prev_texts = texts
             events = [Event(sender="微信", preview=t, kind="new")
                       for t in new_texts[:3]]
+        _diff_ms = _ms(_diff_t0)
+        if _was_badge or _diff_ms > 1000:
+            _src = "角标差分" if _was_badge else "轮询差分"
+            _extra = ""
+            if _was_badge and badge_trigger_at is not None:
+                _extra = (f"，角标触发到差分完成 "
+                          f"{int((time.monotonic() - badge_trigger_at) * 1000)}ms")
+            log(f"[耗时] {_src} {_diff_ms}ms{_extra}。", flush=True)
         badge_triggered = False
         badge_reason = None
+        badge_trigger_at = None
         if events and read_suppressor.active(time.monotonic()):
             # Baseline already updated by merge above, so dropping
             # here won't re-report after the window expires.
-            print("角标消失后抑制已读同步变化"
+            log("角标消失后抑制已读同步变化"
                   f"（{len(events)} 条差分只更新基线，不推送）。",
                   flush=True)
             events = []
         if events:
             _aid, _aname = account_info()
-            print(f"检测到变化[{_aname or _aid or 'default'}]:",
+            log(f"检测到变化[{_aname or _aid or 'default'}]:",
                   [e.describe() for e in events], flush=True)
             if any(is_call_event(e) for e in events):
                 # 来电等不起防抖，立即推送，手机端走 activity 强唤醒
                 push_events(events, dry_run=args.dry_run)
             else:
+                if debounce_since is None:
+                    debounce_since = time.monotonic()
                 debouncer.add(events, time.monotonic())
 
 
@@ -611,4 +649,4 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except KeyboardInterrupt:
-        print("\n已退出。")
+        log("\n已退出。")
