@@ -249,6 +249,7 @@ bin/                预编译二进制
 
 - **手机连不上（clients=0）**：安全组没放行 18787；或服务器在国内、用了未备案域名访问非标准端口被拦截——模块里用**服务器 IP 直连**，别用域名。
 - **后台扫码画面一直加载**：首次构建/下载微信未完成，等 1-2 分钟点「重新加载画面」；看后台容器日志确认微信已启动。SSH 隧道方式下浏览器代理插件可能拦截 127.0.0.1，关掉或换浏览器，隧道窗口保持开着。
+- **改后台密码**：登录后台后在「修改后台密码」卡片里改（需当前密码，新密码至少 10 位，改完重新登录）。
 - **后台打不开/忘记密码**：安全组是否放行 18789；`systemctl status wechat-wake-admin`；忘记密码用 `RESET_ADMIN_PASSWORD=1 sudo bash install.sh` 重置。
 - **换服务器/换令牌后手机连不上**：KernelSU 设置页（或 `http://127.0.0.1:18790`）改新地址令牌保存即可，自动重连不用重启。
 - **收到消息但不唤醒**：先看 `curl http://127.0.0.1:18787/health` 的 clients；再看 watcher 日志 `docker exec wechat-cloud tail -f /home/wechat/watcher.log` 是否检测到变化；手机端日志 `/data/local/tmp/wechat-wake.log`。

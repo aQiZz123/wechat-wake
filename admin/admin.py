@@ -15,6 +15,8 @@
 #   ADMIN_BIND            监听地址，默认 0.0.0.0
 #   ADMIN_PORT            监听端口，默认 18789
 #   ADMIN_PASSWORD_HASH   pbkdf2 哈希（必填，无哈希拒绝启动）
+#   ADMIN_ENV_FILE        admin.env 路径（改密码时回写哈希），
+#                         默认 /opt/wechat-wake/admin.env
 #   WAKE_PORT             信号服务端口，默认 18787（查 clients 数）
 #   MODULE_ZIP            预填模块 zip 路径，默认 /root/wechat-wake-magisk.zip
 #   CLOUD_DIR             微信容器目录，默认 /opt/wechat-cloud
@@ -47,6 +49,8 @@ from urllib.parse import urlparse, parse_qs, unquote
 BIND = os.environ.get("ADMIN_BIND", "0.0.0.0")
 PORT = int(os.environ.get("ADMIN_PORT", "18789"))
 PASSWORD_HASH = os.environ.get("ADMIN_PASSWORD_HASH", "")
+ADMIN_ENV_FILE = os.environ.get(
+    "ADMIN_ENV_FILE", "/opt/wechat-wake/admin.env")
 WAKE_PORT = int(os.environ.get("WAKE_PORT", "18787"))
 MODULE_ZIP = os.environ.get("MODULE_ZIP", "/root/wechat-wake-magisk.zip")
 WAKE_ENV = os.environ.get("WAKE_ENV", "/opt/wechat-wake/wake.env")
@@ -319,6 +323,45 @@ def verify_password(password, stored):
         return False
 
 
+_password_lock = threading.Lock()
+
+
+def persist_password_hash(new_hash):
+    """把新哈希原子写回 admin.env（保留其它配置行，权限 600）。
+
+    文件不存在或写失败时抛 OSError，调用方不得更新内存中的哈希，
+    避免出现「重启后密码变回旧的」。
+    """
+    with open(ADMIN_ENV_FILE, "r", encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    out, replaced = [], False
+    for line in lines:
+        if line.startswith("ADMIN_PASSWORD_HASH="):
+            if not replaced:
+                out.append("ADMIN_PASSWORD_HASH=" + new_hash)
+                replaced = True
+            # 重复的旧哈希行直接丢弃，避免 systemd 读到旧值
+        else:
+            out.append(line)
+    if not replaced:
+        out.append("ADMIN_PASSWORD_HASH=" + new_hash)
+    tmp = ADMIN_ENV_FILE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("\n".join(out) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, ADMIN_ENV_FILE)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 _sessions = {}
 _sessions_lock = threading.Lock()
 _login_fails = {}
@@ -350,6 +393,11 @@ def valid_session(token):
 def drop_session(token):
     with _sessions_lock:
         _sessions.pop(token, None)
+
+
+def drop_all_sessions():
+    with _sessions_lock:
+        _sessions.clear()
 
 
 def login_locked(ip):
@@ -670,6 +718,19 @@ iframe{width:100%;height:620px;border:1px solid #dde3e9;border-radius:10px;backg
   http://127.0.0.1:18790）填下面两项，保存自动重连：</p>
   <p>服务器地址：<code id="setupUrl">加载中…</code></p>
   <p>令牌：<code id="setupToken">加载中…</code></p></div>
+ <div class="card"><h2>修改后台密码</h2>
+  <p class="muted">改完所有设备都要用新密码重新登录。忘记当前密码时，
+  在服务器上重跑一键命令并带 RESET_ADMIN_PASSWORD=1 重置。</p>
+  <div style="display:grid;gap:10px;max-width:420px">
+   <input id="curPw" type="password" placeholder="当前密码"
+    autocomplete="current-password">
+   <input id="newPw" type="password" placeholder="新密码（至少 10 位）"
+    autocomplete="new-password">
+   <input id="newPw2" type="password" placeholder="再输入一次新密码"
+    autocomplete="new-password">
+   <p class="err" id="pwErr"></p>
+   <button onclick="changePassword()">修改密码</button>
+  </div></div>
  <div class="card"><h2>日志（当前账号）</h2>
   <div class="row">
    <button class="ghost" onclick="loadLogs('watcher')">watcher</button>
@@ -695,6 +756,19 @@ async function login(){const pw=document.getElementById('pw').value;
 document.getElementById('loginBtn').onclick=login;
 document.getElementById('pw').addEventListener('keydown',e=>{if(e.key==='Enter')login()});
 async function logout(){await fetch('/api/logout',{method:'POST'});showLogin()}
+async function changePassword(){
+ const err=document.getElementById('pwErr');err.textContent='';
+ const cur=document.getElementById('curPw').value;
+ const nw=document.getElementById('newPw').value;
+ const nw2=document.getElementById('newPw2').value;
+ if(nw.length<10){err.textContent='新密码至少 10 位';return}
+ if(nw!==nw2){err.textContent='两次输入的新密码不一致';return}
+ const r=await fetch('/api/change-password',{method:'POST',
+  headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({current_password:cur,new_password:nw})});
+ const d=await r.json().catch(()=>({}));
+ if(r.ok){alert('密码已修改，请用新密码重新登录');showLogin()}
+ else err.textContent=d.error||'修改失败'}
 async function refresh(){try{const r=await api('/api/status');const d=await r.json();
  accounts=d.accounts||[];
  if(!accounts.find(x=>x.id===curAcct))curAcct=accounts.length?accounts[0].id:null;
@@ -890,6 +964,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {"ok": True}, {
                 "Set-Cookie": "%s=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
                               % COOKIE_NAME})
+        elif path == "/api/change-password":
+            if self.require_auth():
+                self.handle_change_password()
         elif path == "/api/accounts":
             if self.require_auth():
                 self.handle_add_account()
@@ -945,6 +1022,42 @@ class Handler(BaseHTTPRequestHandler):
             login_failed(ip)
             time.sleep(0.5)
             self.send_json(401, {"error": "密码错误"})
+
+    def handle_change_password(self):
+        global PASSWORD_HASH
+        ip = self.client_address[0]
+        if login_locked(ip):
+            self.send_json(429, {"error": "失败次数过多，请 5 分钟后再试"})
+            return
+        data = self.read_json()
+        current = str(data.get("current_password", ""))
+        new = str(data.get("new_password", ""))
+        if not current or not verify_password(current, PASSWORD_HASH):
+            login_failed(ip)
+            time.sleep(0.5)
+            self.send_json(401, {"error": "当前密码错误"})
+            return
+        if len(new) < 10 or len(new) > 128:
+            self.send_json(400, {"error": "新密码需为 10–128 位"})
+            return
+        if new == current:
+            self.send_json(400, {"error": "新密码不能与当前密码相同"})
+            return
+        new_hash = hash_password(new)
+        with _password_lock:
+            try:
+                persist_password_hash(new_hash)
+            except OSError:
+                self.send_json(500, {
+                    "error": "密码未能保存到服务器（admin.env 不可写），"
+                             "密码未修改"})
+                return
+            PASSWORD_HASH = new_hash
+        login_succeeded(ip)
+        drop_all_sessions()
+        self.send_json(200, {"ok": True}, {
+            "Set-Cookie": "%s=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+                          % COOKIE_NAME})
 
     def account_view(self, a, mem_map):
         status = container_status(a["container"])
