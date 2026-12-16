@@ -237,7 +237,11 @@ func main() {
 		pl := parsePayload(r)
 		// 容器优先: 平板事件先扣住几秒, 容器同类事件到了就取消平板的;
 		// 容器没报 (掉线/PC 登录中) 才由平板兜底广播。
-		if pl.Source == "tablet" && (pl.Type == "wake" || pl.Type == "call") && tabletHold(pl.Type) > 0 {
+		// 旧版平板 App (v1.1) 不带 source 字段, account_id 为空/0, 同样按平板处理;
+		// 容器 watcher 恒带 source=wechat-atspi 与真实 account_id。
+		isTablet := pl.Source == "tablet" ||
+			(pl.Source == "" && (pl.AccountID == "" || pl.AccountID == "0"))
+		if isTablet && (pl.Type == "wake" || pl.Type == "call") && tabletHold(pl.Type) > 0 {
 			mu.Lock()
 			if last, ok := lastSent[pl.Type]; ok && time.Since(last) < dedupWindow(pl.Type) {
 				mu.Unlock()
