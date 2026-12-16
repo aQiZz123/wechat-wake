@@ -31,11 +31,10 @@ var (
 	lastSent = map[string]time.Time{}
 )
 
-// dedupWindow 各事件类型的去重窗口秒数 (DEDUP_SEC 可覆盖 wake)。
+// dedupWindow 各事件类型的去重窗口秒数。默认 wake/call 不去重, 信号来就广播
+// (DEDUP_SEC 可覆盖, 设 15 恢复旧行为); 掉线/恢复保留 60 秒防刷屏。
 func dedupWindow(typ string) time.Duration {
 	switch typ {
-	case "call":
-		return 30 * time.Second
 	case "login_expired", "login_restored":
 		return 60 * time.Second
 	default:
@@ -45,7 +44,7 @@ func dedupWindow(typ string) time.Duration {
 				return time.Duration(n) * time.Second
 			}
 		}
-		return 15 * time.Second
+		return 0
 	}
 }
 
@@ -199,18 +198,22 @@ func sendEvent(pl wakePayload) int {
 	return n
 }
 
-// tabletHold 平板事件等待容器优先的秒数 (TABLET_HOLD_SEC 可覆盖, 0=不等待)。
+// tabletHold 平板事件等待容器优先的秒数。默认 0 不等待, 谁先报谁唤醒;
+// TABLET_HOLD_SEC=8 可恢复容器优先 (来电扣一半, 最少 1 秒)。
 func tabletHold(typ string) time.Duration {
 	if v := os.Getenv("TABLET_HOLD_SEC"); v != "" {
 		var n int
 		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n >= 0 {
+			if typ == "call" && n > 0 {
+				n = n / 2
+				if n < 1 {
+					n = 1
+				}
+			}
 			return time.Duration(n) * time.Second
 		}
 	}
-	if typ == "call" {
-		return 3 * time.Second
-	}
-	return 8 * time.Second
+	return 0
 }
 
 func main() {

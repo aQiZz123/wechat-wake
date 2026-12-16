@@ -17,6 +17,11 @@ if [ ! -f /data/adb/wechat-wake/config.env ] && [ -f "$MODPATH/config.env" ] \
   chmod 600 /data/adb/wechat-wake/config.env
   ui_print "已导入预填服务器配置"
 fi
+# v2.2.4 起默认无冷却: 把旧版默认 COOLDOWN=20 迁移为 0 (自定义值不动)
+if [ -f /data/adb/wechat-wake/config.env ] && grep -q "^COOLDOWN=20$" /data/adb/wechat-wake/config.env; then
+  sed -i "s/^COOLDOWN=20$/COOLDOWN=0/" /data/adb/wechat-wake/config.env
+  ui_print "已将旧版默认冷却 20 秒改为 0（信号来就唤醒）"
+fi
 set_perm "$MODPATH/service.sh" 0 0 0755
 set_perm "$MODPATH/action.sh" 0 0 0755
 set_perm "$MODPATH/bin/wake-client" 0 0 0755

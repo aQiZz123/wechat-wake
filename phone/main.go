@@ -255,7 +255,7 @@ func wake() { wakeMode("") }
 
 // wakeMode: forceMode 非空时强制唤醒方式 (来电用 activity)，且不吃冷却。
 func wakeMode(forceMode string) {
-	cooldown := 20 * time.Second
+	cooldown := time.Duration(0) // 默认无冷却, 信号来就唤醒 (COOLDOWN 可覆盖)
 	if v := getCfg("COOLDOWN"); v != "" {
 		var n int
 		if _, err := fmt.Sscanf(v, "%d", &n); err == nil {
@@ -533,7 +533,7 @@ func saveConfig(w http.ResponseWriter, r *http.Request) {
 		merged["HOME_AFTER"] = "1"
 	}
 	if merged["COOLDOWN"] == "" {
-		merged["COOLDOWN"] = "20"
+		merged["COOLDOWN"] = "0"
 	}
 	if merged["LOG_FILE"] == "" {
 		merged["LOG_FILE"] = "/data/local/tmp/wechat-wake.log"
