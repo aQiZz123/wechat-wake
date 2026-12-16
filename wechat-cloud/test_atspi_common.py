@@ -113,13 +113,21 @@ class BadgeTest(unittest.TestCase):
 
     def test_badge_monitor(self):
         m = BadgeMonitor()
-        self.assertFalse(m.update(0))      # baseline
-        self.assertFalse(m.update(0))
-        self.assertTrue(m.update(120))     # badge appears
-        self.assertFalse(m.update(125))    # same digit, jitter
-        self.assertTrue(m.update(170))     # grows (more unread)
-        self.assertFalse(m.update(0))      # read elsewhere
-        self.assertTrue(m.update(120))     # appears again
+        self.assertIsNone(m.update(0, 0.0))        # baseline
+        self.assertIsNone(m.update(0, 0.5))
+        self.assertEqual(m.update(120, 1.0), "appear")
+        self.assertIsNone(m.update(123, 4.0))      # jitter < 5
+        self.assertEqual(m.update(129, 5.0), "grow")   # digit change +6
+        self.assertEqual(m.update(120, 8.0), "shrink") # read elsewhere
+        self.assertEqual(m.update(0, 11.0), "shrink")  # badge gone
+        self.assertEqual(m.update(120, 14.0), "appear")
+
+    def test_badge_monitor_cooldown(self):
+        m = BadgeMonitor()
+        m.update(100, 0.0)
+        self.assertEqual(m.update(110, 1.0), "grow")
+        self.assertIsNone(m.update(120, 1.5))  # animation frame, coalesced
+        self.assertEqual(m.update(130, 4.0), "grow")
 
 
 if __name__ == "__main__":

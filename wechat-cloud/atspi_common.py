@@ -459,27 +459,43 @@ def count_red_pixels(data: bytes, bytes_per_line: int,
 class BadgeMonitor:
     """Unread-badge red-pixel state machine.
 
-    Fires when the badge appears (absent -> present) or grows
-    noticeably while present (digit count / width increase, e.g.
-    9 -> 10 unread). Shrinking/disappearing (read elsewhere) only
-    updates the baseline. First sample is baseline, never fires.
+    Returns a trigger reason or None:
+    - "appear": badge absent -> present
+    - "grow":   red px grew >= CHANGE_MIN while present (digit shape
+                changes like 2 -> 3 alter red area by only a few px,
+                so the threshold is deliberately small)
+    - "shrink": red px shrank >= CHANGE_MIN (read elsewhere, or a new
+                message after partial read). Caller should diff-check
+                immediately but NOT double-click locate.
+    First sample is baseline, never fires. A short cooldown after
+    firing coalesces badge animation frames into one trigger.
     """
 
     PRESENT_MIN = 20   # red px for a one-digit badge (~17x17 disc)
-    GROW_MIN = 15      # extra red px signalling more unread
+    CHANGE_MIN = 5     # red px delta signalling a digit change
+    COOLDOWN_SEC = 2.0
 
     def __init__(self):
         self.prev: int | None = None
+        self._last_fire: float | None = None
 
-    def update(self, red: int) -> bool:
+    def update(self, red: int, now: float | None = None) -> str | None:
         prev, self.prev = self.prev, red
         if prev is None:
-            return False
+            return None
         if prev < self.PRESENT_MIN <= red:
-            return True
-        if red >= self.PRESENT_MIN and red - prev >= self.GROW_MIN:
-            return True
-        return False
+            reason = "appear"
+        elif red >= self.PRESENT_MIN and red - prev >= self.CHANGE_MIN:
+            reason = "grow"
+        elif prev >= self.PRESENT_MIN and prev - red >= self.CHANGE_MIN:
+            reason = "shrink"
+        else:
+            return None
+        if now is not None and self._last_fire is not None \
+                and now - self._last_fire < self.COOLDOWN_SEC:
+            return None
+        self._last_fire = now
+        return reason
 
 
 class Debouncer:

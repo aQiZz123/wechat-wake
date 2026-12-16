@@ -454,6 +454,7 @@ def main() -> int:
     badge_monitor = BadgeMonitor()
     nav = find_chat_nav(root) if badge_watch else None
     badge_triggered = False
+    badge_reason = None
     if badge_capture is not None and badge_capture.ok and nav:
         red = badge_capture.red_pixels(nav["badge"])
         if red is not None:
@@ -480,10 +481,17 @@ def main() -> int:
         # waiting for the poll interval.
         if badge_capture is not None and badge_capture.ok and nav:
             red = badge_capture.red_pixels(nav["badge"])
-            if red is not None and badge_monitor.update(red):
-                badge_triggered = True
-                print(f"角标变化（红色像素 {red}），立即抓取会话差分。",
-                      flush=True)
+            if red is not None:
+                prev_red = badge_monitor.prev
+                reason = badge_monitor.update(red, now)
+                if prev_red is not None and abs(red - prev_red) >= 2:
+                    print(f"角标像素 {prev_red} -> {red}"
+                          f"（{red - prev_red:+d}）。", flush=True)
+                if reason:
+                    badge_triggered = True
+                    badge_reason = reason
+                    print(f"角标变化触发差分（原因 {reason}，"
+                          f"红色像素 {prev_red} -> {red}）。", flush=True)
         # Poll on interval, or immediately when the message DB changed.
         if not db_changed and not badge_triggered \
                 and now - last_poll < args.interval:
@@ -508,7 +516,8 @@ def main() -> int:
             push_login_event(ev, dry_run=args.dry_run)
         if entries or baseline:
             events = merge_entries(baseline, entries)
-            if badge_triggered and not events and entries \
+            if badge_triggered and badge_reason in ("appear", "grow") \
+                    and not events and entries \
                     and badge_dblclick and nav:
                 # Badge grew but sender is below the fold (pinned
                 # chats): double-click nav icon to jump to the
@@ -548,6 +557,7 @@ def main() -> int:
             events = [Event(sender="微信", preview=t, kind="new")
                       for t in new_texts[:3]]
         badge_triggered = False
+        badge_reason = None
         if events:
             _aid, _aname = account_info()
             print(f"检测到变化[{_aname or _aid or 'default'}]:",
