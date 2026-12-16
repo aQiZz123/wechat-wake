@@ -23,6 +23,9 @@ Secrets come from environment variables only:
     BADGE_DOUBLE_CLICK 角标变化但可见区差分无事件时, 双击导航聊天图标
                        定位到未读会话再抓差分 (默认 1; 0 = 关闭)。
                        注意: 双击可能打开该会话并同步已读
+    BADGE_READ_SUPPRESS_SEC 角标消失 (已在手机读过) 后抑制已读同步
+                       差分推送的窗口秒数 (默认 10; 0 = 关闭)。窗口内
+                       差分只更新基线不推送; 角标重新出现立即解除
 With neither RELAY_URL nor WXPUSHER_SPT set it runs in dry-run print mode.
 
 Optional trigger: --db-glob '/home/wechat/**/message_*.db' stats those files
@@ -41,7 +44,8 @@ import sys
 import time
 import urllib.request
 
-from atspi_common import (BadgeMonitor, Debouncer, Event, collect_texts,
+from atspi_common import (BadgeMonitor, Debouncer, Event,
+                          ReadSyncSuppressor, collect_texts,
                           count_red_pixels, diff_texts, extract_entries,
                           find_chat_nav, merge_entries, walk)
 from atspi_live import AtspiUnavailable, snapshot
@@ -452,6 +456,12 @@ def main() -> int:
     badge_dblclick = os.environ.get("BADGE_DOUBLE_CLICK", "1") != "0"
     badge_capture = BadgeCapture() if badge_watch else None
     badge_monitor = BadgeMonitor()
+    try:
+        suppress_sec = float(
+            os.environ.get("BADGE_READ_SUPPRESS_SEC", "10"))
+    except ValueError:
+        suppress_sec = 10.0
+    read_suppressor = ReadSyncSuppressor(window=suppress_sec)
     nav = find_chat_nav(root) if badge_watch else None
     badge_triggered = False
     badge_reason = None
@@ -469,7 +479,12 @@ def main() -> int:
         time.sleep(0.5)
         now = time.monotonic()
         if debouncer.ready(now):
-            push_events(debouncer.flush(), dry_run=args.dry_run)
+            pending = debouncer.flush()
+            if read_suppressor.active(now):
+                print("角标消失后抑制已读同步变化"
+                      f"（丢弃 {len(pending)} 条待推送）。", flush=True)
+            else:
+                push_events(pending, dry_run=args.dry_run)
 
         db_changed = False
         if args.db_glob:
@@ -488,12 +503,18 @@ def main() -> int:
                     print(f"角标像素 {prev_red} -> {red}"
                           f"（{red - prev_red:+d}）。", flush=True)
                 if reason == "disappear":
-                    # Badge gone = already read on the phone: update
-                    # baseline only, no diff / double-click / push.
+                    # Badge gone = already read on the phone: no diff
+                    # / double-click / push, and suppress the read-
+                    # state sync diff the poll would otherwise relay
+                    # seconds later.
+                    read_suppressor.start(now)
                     print(f"角标消失（已读），不推送"
                           f"（红色像素 {prev_red} -> {red}）。",
                           flush=True)
                 elif reason:
+                    if reason == "appear":
+                        # Genuine new message: lift read suppression.
+                        read_suppressor.clear()
                     badge_triggered = True
                     badge_reason = reason
                     print(f"角标变化触发差分（原因 {reason}，"
@@ -568,6 +589,13 @@ def main() -> int:
                       for t in new_texts[:3]]
         badge_triggered = False
         badge_reason = None
+        if events and read_suppressor.active(time.monotonic()):
+            # Baseline already updated by merge above, so dropping
+            # here won't re-report after the window expires.
+            print("角标消失后抑制已读同步变化"
+                  f"（{len(events)} 条差分只更新基线，不推送）。",
+                  flush=True)
+            events = []
         if events:
             _aid, _aname = account_info()
             print(f"检测到变化[{_aname or _aid or 'default'}]:",

@@ -2,8 +2,9 @@
 """Unit tests for session extraction / merge (scroll false-positive fix)."""
 import unittest
 
-from atspi_common import (BadgeMonitor, Entry, Node, count_red_pixels,
-                          extract_entries, find_chat_nav, merge_entries)
+from atspi_common import (BadgeMonitor, Entry, Node, ReadSyncSuppressor,
+                          count_red_pixels, extract_entries, find_chat_nav,
+                          merge_entries)
 
 
 def row(name, x=235, y=145, w=240, h=65):
@@ -125,6 +126,21 @@ class BadgeTest(unittest.TestCase):
         self.assertEqual(m.update(130, 17.0), "shrink")   # still present
         self.assertEqual(m.update(19, 20.0), "disappear") # below PRESENT_MIN
         self.assertIsNone(m.update(0, 23.0))
+
+    def test_read_sync_suppressor(self):
+        s = ReadSyncSuppressor(window=10.0)
+        self.assertFalse(s.active(0.0))
+        s.start(100.0)                 # badge disappeared at t=100
+        self.assertTrue(s.active(100.0))
+        self.assertTrue(s.active(109.9))   # read-sync diff suppressed
+        self.assertFalse(s.active(110.0))  # window expired
+        self.assertFalse(s.active(120.0))
+        s.start(200.0)
+        s.clear()                      # badge reappeared: real message
+        self.assertFalse(s.active(201.0))
+        off = ReadSyncSuppressor(window=0)
+        off.start(0.0)
+        self.assertFalse(off.active(0.0))  # disabled
 
     def test_badge_monitor_cooldown(self):
         m = BadgeMonitor()

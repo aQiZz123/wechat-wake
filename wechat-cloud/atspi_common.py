@@ -506,6 +506,40 @@ class BadgeMonitor:
         return reason
 
 
+class ReadSyncSuppressor:
+    """Suppress diff events right after the unread badge disappears.
+
+    Badge -> 0 means the user already read on the phone; the read
+    state then syncs into the container session list seconds later,
+    and the regular poll diff sees unread/preview changes and would
+    push anyway, bypassing the disappear no-push rule. For a short
+    window after disappear, diff events only update the baseline
+    (merge already ran) and are not relayed. A badge reappearing
+    (genuine new message) clears the window immediately. Muted
+    chats never raise the badge, so they never enter this path.
+    window<=0 disables suppression.
+    """
+
+    def __init__(self, window: float = 10.0):
+        self.window = window
+        self._until: float | None = None
+
+    def start(self, now: float) -> None:
+        if self.window > 0:
+            self._until = now + self.window
+
+    def clear(self) -> None:
+        self._until = None
+
+    def active(self, now: float) -> bool:
+        if self._until is None:
+            return False
+        if now >= self._until:
+            self._until = None
+            return False
+        return True
+
+
 class Debouncer:
     """Coalesce bursts: emit pending events after `quiet` seconds of calm,
     at most `max_wait` after the first pending event. Pure logic, clock
