@@ -465,8 +465,9 @@ class BadgeMonitor:
                 changes like 2 -> 3 alter red area by only a few px,
                 so the threshold is deliberately small)
     - "shrink": red px shrank >= CHANGE_MIN (read elsewhere, or a new
-                message after partial read). Caller should diff-check
-                immediately but NOT double-click locate.
+                message whose digit shape has less red area, e.g.
+                9 -> 10). Caller diff-checks immediately and, if no
+                events, double-click locates like grow.
     First sample is baseline, never fires. A short cooldown after
     firing coalesces badge animation frames into one trigger.
     """

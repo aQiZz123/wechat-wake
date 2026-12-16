@@ -516,13 +516,17 @@ def main() -> int:
             push_login_event(ev, dry_run=args.dry_run)
         if entries or baseline:
             events = merge_entries(baseline, entries)
-            if badge_triggered and badge_reason in ("appear", "grow") \
+            if badge_triggered \
                     and not events and entries \
                     and badge_dblclick and nav:
-                # Badge grew but sender is below the fold (pinned
-                # chats): double-click nav icon to jump to the
-                # unread conversation, then diff again. This may
-                # open the conversation and sync read state.
+                # Badge changed (appear/grow/shrink: digit shape
+                # changes can shrink red area even for new messages)
+                # but sender is below the fold (pinned chats):
+                # double-click nav icon to jump to the unread
+                # conversation, then diff again. Shrink may also be
+                # a read elsewhere; diff with no events broadcasts
+                # nothing. This may open the conversation and sync
+                # read state.
                 print("角标变化但可见区无差分，双击导航图标定位未读会话。",
                       flush=True)
                 double_click_nav(nav["center"])
