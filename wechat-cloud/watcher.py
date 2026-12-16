@@ -14,6 +14,9 @@ Secrets come from environment variables only:
     WXPUSHER_CLICK_URL default weixin://  (tap notification -> open WeChat)
     LOGIN_ALERT_AFTER_SEC 曾登录后会话行持续为 0 达此秒数判定掉线并
                        提醒手机 (默认 180; 0 = 关闭掉线提醒)
+    SCROLL_INTERVAL_SEC 定期滚动会话列表逐屏读取的间隔 (默认 30; 0 = 关闭)。
+                       置顶会话占满可见区时, 非置顶新消息在列表下方,
+                       不滚动读不到
 With neither RELAY_URL nor WXPUSHER_SPT set it runs in dry-run print mode.
 
 Optional trigger: --db-glob '/home/wechat/**/message_*.db' stats those files
@@ -26,11 +29,13 @@ import argparse
 import glob
 import json
 import os
+import shutil
+import subprocess
 import sys
 import time
 import urllib.request
 
-from atspi_common import Debouncer, Event, collect_texts, diff_entries, diff_texts, extract_entries
+from atspi_common import Debouncer, Event, collect_texts, diff_texts, extract_entries, merge_entries, walk
 from atspi_live import AtspiUnavailable, snapshot
 
 WXPUSHER_URL = "https://wxpusher.zjiecode.com/api/send/message/simple-push"
@@ -223,6 +228,80 @@ def db_signature(patterns: list[str]) -> tuple:
     return tuple(sig)
 
 
+def _xdotool(*args: str) -> None:
+    try:
+        subprocess.run(["xdotool", *args], timeout=5,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def maximize_wechat() -> None:
+    """Stretch the WeChat window to the full virtual screen so the
+    session list shows as many rows as possible (~22 at 1280x1600)."""
+    if not shutil.which("xdotool"):
+        return
+    res = os.environ.get("RESOLUTION", "1280x1600")
+    try:
+        w, h = res.lower().split("x")
+    except ValueError:
+        w, h = "1280", "1600"
+    _xdotool("search", "--onlyvisible", "--name", "微信",
+             "windowmove", "0", "0", "windowsize", w, h)
+
+
+def session_list_center(root) -> tuple[int, int] | None:
+    """Center of the session-list column, from visible row extents."""
+    rows = []
+    for node, _ in walk(root):
+        if node.role.strip().lower() not in ("list item", "list-item"):
+            continue
+        e = node.extents or {}
+        if 180 <= e.get("width", 0) <= 340 and 45 <= e.get("height", 0) <= 90 \
+                and e.get("x", 9999) < 700:
+            rows.append(e)
+    if not rows:
+        return None
+    x = int(sum(r["x"] + r["width"] / 2 for r in rows) / len(rows))
+    y = int((min(r["y"] for r in rows) + max(r["y"] + r["height"] for r in rows)) / 2)
+    return x, y
+
+
+def scroll_scan(app_pattern: str, baseline: dict, initial: bool = False) -> list[Event]:
+    """Scroll the session list screen by screen, merging each screen
+    into the baseline, then scroll back to the top. Catches messages
+    pushed below the fold by pinned chats."""
+    if not shutil.which("xdotool"):
+        return []
+    maximize_wechat()
+    time.sleep(0.4)
+    root, _ = snapshot(app_pattern)
+    if root is None:
+        return []
+    center = session_list_center(root)
+    if center is None:
+        return []
+    x, y = center
+    _xdotool("mousemove", str(x), str(y))
+    events: list[Event] = []
+    # First screen is already visible; then wheel down screen by screen.
+    events += merge_entries(baseline, extract_entries(root), initial=initial)
+    for _ in range(6):
+        _xdotool("click", "--repeat", "12", "--delay", "30", "5")
+        time.sleep(0.7)
+        root, _ = snapshot(app_pattern)
+        if root is None:
+            break
+        before = len(baseline)
+        events += merge_entries(baseline, extract_entries(root), initial=initial)
+        if len(baseline) == before:
+            break  # reached the bottom, no new senders
+    _xdotool("click", "--repeat", "90", "--delay", "10", "4")
+    time.sleep(0.4)
+    return events
+
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="微信 AT-SPI 会话监听")
     ap.add_argument("--app", default=r"wechat|微信")
@@ -250,6 +329,20 @@ def main() -> int:
 
     prev_entries = extract_entries(root)
     prev_texts = collect_texts(root)
+    baseline: dict = {}
+    merge_entries(baseline, prev_entries, initial=True)
+    try:
+        scroll_interval = float(os.environ.get("SCROLL_INTERVAL_SEC", "30"))
+    except ValueError:
+        scroll_interval = 30.0
+    if scroll_interval > 0 and prev_entries:
+        try:
+            scroll_scan(args.app, baseline, initial=True)
+            print(f"滚动全量基线：合并后 {len(baseline)} 个会话。", flush=True)
+        except Exception as exc:
+            print(f"滚动基线失败（不影响正常监听）: {exc}", file=sys.stderr, flush=True)
+    # 登录后首次见到会话行立即滚动扫描+最大化窗口, 不等满一个间隔
+    last_scroll = time.monotonic() if prev_entries else 0.0
     _aid, _aname = account_info()
     print(f"基线[{_aname or _aid or 'default'}]：识别到 "
           f"{len(prev_entries)} 条会话行，{len(prev_texts)} 条文本。",
@@ -303,9 +396,15 @@ def main() -> int:
         ev = login_monitor.update(now, len(entries))
         if ev:
             push_login_event(ev, dry_run=args.dry_run)
-        if entries or prev_entries:
-            events = diff_entries(prev_entries, entries)
-            prev_entries = entries
+        if entries or baseline:
+            events = merge_entries(baseline, entries)
+            if scroll_interval > 0 and entries and \
+                    now - last_scroll >= scroll_interval:
+                last_scroll = now
+                try:
+                    events += scroll_scan(args.app, baseline)
+                except Exception as exc:
+                    print(f"滚动扫描失败: {exc}", file=sys.stderr, flush=True)
         else:
             texts = collect_texts(root)
             new_texts = diff_texts(prev_texts, texts)

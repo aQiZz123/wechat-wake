@@ -31,6 +31,11 @@ _TIME_RE = re.compile(
 )
 # Real Linux WeChat packs unread as "[2]" in the row's accessible name.
 _UNREAD_RE = re.compile(r"^(\d{1,3}\+?|99\+|\[\d{1,3}\+?\])$")
+# Pin/unpin operations replace the preview with a marker text; that is
+# not a new message and must not fire (baseline still updates).
+PINNED_MARKERS = {"已置顶", "已取消置顶", "取消置顶", "Pinned", "Unpinned"}
+# Sender may carry an unread annotation, e.g. "张三（未读 1）".
+_SENDER_UNREAD_RE = re.compile(r"^(.*?)[（(]未读\s*(\d+)\+?[）)]$")
 # UI chrome that is not a message preview; filtered out of entry extraction.
 _CHROME_TEXTS = {
     "微信", "通讯录", "发现", "我", "搜索", "发送", "文件传输助手",
@@ -162,6 +167,10 @@ def _entry_from_texts(texts: list[str]) -> Entry | None:
             preview = t
     if not preview and not unread:
         return None
+    m = _SENDER_UNREAD_RE.match(sender)
+    if m and m.group(1).strip():
+        sender = m.group(1).strip()
+        unread = unread or m.group(2)
     return Entry(sender=sender, preview=preview, unread=unread,
                  time=when, raw=tuple(cleaned))
 
@@ -294,9 +303,44 @@ def diff_entries(old: list[Entry], new: list[Entry]) -> list[Event]:
     old_map = {e.sender: e for e in old}
     events = []
     for e in new:
+        if e.preview.strip() in PINNED_MARKERS:
+            continue
         prev = old_map.get(e.sender)
         if prev is None:
             events.append(Event(e.sender, e.preview, e.unread, "new"))
+        elif prev.preview != e.preview or (
+            e.unread and prev.unread != e.unread
+        ):
+            events.append(Event(e.sender, e.preview, e.unread, "changed"))
+    return events
+
+
+def merge_entries(baseline: dict, entries: list[Entry],
+                  initial: bool = False) -> list[Event]:
+    """Merge one screen of entries into the sender-keyed baseline.
+
+    The session list is virtualized: only visible rows exist in the
+    AT-SPI tree, and pinned chats can push new messages below the fold.
+    The watcher therefore scrolls and feeds each screen through here.
+    Rows merely appearing/disappearing due to scrolling never fire:
+    an event needs a preview/unread change vs the baseline, or a
+    never-seen sender carrying unread. ``initial`` (first full scan)
+    only builds the baseline.
+    """
+    events = []
+    for e in entries:
+        prev = baseline.get(e.sender)
+        baseline[e.sender] = e
+        if initial or e.preview.strip() in PINNED_MARKERS:
+            continue
+        if prev is None:
+            if e.unread:
+                events.append(Event(e.sender, e.preview, e.unread, "new"))
+        elif prev.preview.strip() in PINNED_MARKERS:
+            # Preview was a pin marker; a real preview now means a
+            # message arrived after pinning.
+            if e.preview or e.unread:
+                events.append(Event(e.sender, e.preview, e.unread, "changed"))
         elif prev.preview != e.preview or (
             e.unread and prev.unread != e.unread
         ):

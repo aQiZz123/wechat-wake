@@ -3,7 +3,7 @@
 # WeChat (accessibility env) + AT-SPI watcher posting wake events to host.
 set -uo pipefail
 export HOME=/home/wechat XDG_RUNTIME_DIR=/run/user/1000
-export DISPLAY="${DISPLAY:-:99}" RESOLUTION="${RESOLUTION:-1280x800}"
+export DISPLAY="${DISPLAY:-:99}" RESOLUTION="${RESOLUTION:-1280x1600}"
 export QT_ACCESSIBILITY=1 QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1
 export GTK_MODULES=gail:atk-bridge NO_AT_BRIDGE=0
 CACHE=/opt/wechat-cache
