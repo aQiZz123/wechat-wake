@@ -2,10 +2,10 @@
 """Unit tests for session extraction / merge (scroll false-positive fix)."""
 import unittest
 
-from atspi_common import (BadgeMonitor, Debouncer, Entry, Event, Node,
-                          ReadSyncSuppressor,
+from atspi_common import (BadgeMonitor, CallWindowMonitor, Debouncer,
+                          Entry, Event, Node, ReadSyncSuppressor,
                           count_red_pixels, extract_entries, find_chat_nav,
-                          merge_entries)
+                          is_call_window, merge_entries, parse_wmctrl)
 
 
 def row(name, x=235, y=145, w=240, h=65):
@@ -162,6 +162,29 @@ class DebouncerTest(unittest.TestCase):
         self.assertTrue(d.ready(2.0))  # max_wait from first event wins
         self.assertEqual(len(d.flush()), 2)
         self.assertFalse(d.has_pending)
+
+
+class CallWindowTest(unittest.TestCase):
+    def test_parse_and_size(self):
+        wins = parse_wmctrl(
+            "0x01000031  0 0 0 1280 1600 host 微信\n"
+            "0x01000099  0 957 1489 313 110 host 微信\n")
+        self.assertEqual(len(wins), 2)
+        self.assertFalse(is_call_window(1280, 1600))   # main
+        self.assertFalse(is_call_window(280, 380))     # login
+        self.assertTrue(is_call_window(313, 110))      # call popup
+
+    def test_fires_once_per_window(self):
+        main = [{"id": "1", "x": 0, "y": 0, "width": 1280,
+                 "height": 1600, "title": "微信"}]
+        call = {"id": "2", "x": 957, "y": 1489, "width": 313,
+                "height": 110, "title": "微信"}
+        m = CallWindowMonitor()
+        self.assertIsNone(m.update(main))          # baseline
+        self.assertEqual(m.update(main + [call])["id"], "2")
+        self.assertIsNone(m.update(main + [call]))  # same window once
+        self.assertIsNone(m.update(main))           # hangup, reset
+        self.assertEqual(m.update(main + [call])["id"], "2")  # next call
 
 
 if __name__ == "__main__":

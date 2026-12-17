@@ -540,6 +540,56 @@ class ReadSyncSuppressor:
         return True
 
 
+def parse_wmctrl(output: str) -> list[dict]:
+    """Parse `wmctrl -lG` lines: id desktop x y w h host title..."""
+    windows = []
+    for line in output.splitlines():
+        parts = line.split(None, 7)
+        if len(parts) < 7:
+            continue
+        try:
+            windows.append({
+                "id": parts[0], "x": int(parts[2]), "y": int(parts[3]),
+                "width": int(parts[4]), "height": int(parts[5]),
+                "title": parts[7] if len(parts) > 7 else "",
+            })
+        except ValueError:
+            continue
+    return windows
+
+
+def is_call_window(width: int, height: int) -> bool:
+    """Incoming-call popup size (measured 313x110). The main window
+    is full-screen, the login window ~280x380, settings/image
+    previews are larger; a short wide strip is the call banner."""
+    return 200 <= width <= 500 and 80 <= height <= 300
+
+
+class CallWindowMonitor:
+    """Fire once when a new call-sized window appears.
+
+    Badge/session list don't change while ringing, but WeChat shows
+    a small incoming-call window. First sample is baseline (a popup
+    already open at watcher start doesn't fire); a window that
+    disappears is forgotten, so the next call fires again.
+    """
+
+    def __init__(self):
+        self._seen: set[str] | None = None
+
+    def update(self, windows: list[dict]) -> dict | None:
+        ids = {w["id"] for w in windows}
+        if self._seen is None:
+            self._seen = ids
+            return None
+        new = [w for w in windows if w["id"] not in self._seen]
+        self._seen = ids
+        for w in new:
+            if is_call_window(w["width"], w["height"]):
+                return w
+        return None
+
+
 class Debouncer:
     """Coalesce bursts: emit pending events after `quiet` seconds of calm,
     at most `max_wait` after the first pending event. Pure logic, clock

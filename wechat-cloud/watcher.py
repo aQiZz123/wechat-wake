@@ -26,6 +26,9 @@ Secrets come from environment variables only:
     BADGE_READ_SUPPRESS_SEC 角标消失 (已在手机读过) 后抑制已读同步
                        差分推送的窗口秒数 (默认 10; 0 = 关闭)。窗口内
                        差分只更新基线不推送; 角标重新出现立即解除
+    CALL_WINDOW_WATCH  来电小窗监测 (默认 1; 0 = 关闭)。响铃时角标/
+                       会话列表不变, 但微信弹出约 313x110 来电小窗;
+                       0.5 秒查一次可见窗口, 新小窗出现立即发 call
 With neither RELAY_URL nor WXPUSHER_SPT set it runs in dry-run print mode.
 
 Optional trigger: --db-glob '/home/wechat/**/message_*.db' stats those files
@@ -45,10 +48,11 @@ import time
 import urllib.request
 from datetime import datetime
 
-from atspi_common import (BadgeMonitor, Debouncer, Event,
-                          ReadSyncSuppressor, collect_texts,
+from atspi_common import (BadgeMonitor, CallWindowMonitor, Debouncer,
+                          Event, ReadSyncSuppressor, collect_texts,
                           count_red_pixels, diff_texts, extract_entries,
-                          find_chat_nav, merge_entries, walk)
+                          find_chat_nav, merge_entries, parse_wmctrl,
+                          walk)
 from atspi_live import AtspiUnavailable, snapshot
 
 WXPUSHER_URL = "https://wxpusher.zjiecode.com/api/send/message/simple-push"
@@ -363,6 +367,17 @@ class BadgeCapture:
             return None
 
 
+def visible_windows() -> list[dict]:
+    if not shutil.which("wmctrl"):
+        return []
+    try:
+        out = subprocess.run(["wmctrl", "-lG"], timeout=2,
+                             capture_output=True, text=True)
+        return parse_wmctrl(out.stdout)
+    except Exception:
+        return []
+
+
 def double_click_nav(center) -> None:
     """Double-click the left-nav chat icon: WeChat jumps the session
     list to the unread conversation. May open it (marks read)."""
@@ -487,6 +502,10 @@ def main() -> int:
             badge_monitor.update(red)
             log(f"角标监测基线：红色像素 {red}，导航中心 {nav['center']}。",
                   flush=True)
+    call_watch = os.environ.get("CALL_WINDOW_WATCH", "1") != "0"
+    call_monitor = CallWindowMonitor()
+    if call_watch:
+        call_monitor.update(visible_windows())  # baseline, never fires
     debouncer = Debouncer(quiet=args.quiet, max_wait=2.0)
     debounce_since: float | None = None
 
@@ -518,6 +537,17 @@ def main() -> int:
         now = time.monotonic()
         flush_pending(now)
 
+        # Incoming call: badge/session list don't change while
+        # ringing, but a small call window appears. Check every
+        # loop (0.5s) and relay call immediately, once per window.
+        if call_watch:
+            win = call_monitor.update(visible_windows())
+            if win:
+                log(f"来电小窗出现 {win['width']}x{win['height']} "
+                    f"@({win['x']},{win['y']})，立即发 call 信号。",
+                    flush=True)
+                push_events([Event(sender="微信", preview="语音通话",
+                                   kind="call")], dry_run=args.dry_run)
         db_changed = False
         if args.db_glob:
             sig = db_signature(args.db_glob)
