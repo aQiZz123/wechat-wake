@@ -82,7 +82,7 @@ func loadConfig() bool {
 		parsed["SERVER_URL"] = normalizeServerURL(v)
 	}
 	// 环境变量可覆盖（便于测试）
-	for _, k := range []string{"SERVER_URL", "TOKEN", "WAKE_MODE", "WAKE_CMD", "NOTIFY_CMD", "COOLDOWN", "LOG_FILE", "WAKE_USERS", "ACCOUNT_USERS"} {
+	for _, k := range []string{"SERVER_URL", "TOKEN", "WAKE_MODE", "WAKE_CMD", "NOTIFY_CMD", "COOLDOWN", "LOG_FILE", "WAKE_USERS", "ACCOUNT_USERS", "CALL_MODE"} {
 		if v := os.Getenv(k); v != "" {
 			parsed[k] = v
 		}
@@ -286,10 +286,21 @@ func selectUsers(accountID string) ([]string, bool) {
 
 var lastWake time.Time
 
-func wake(accountID string) { wakeMode("", accountID) }
+func wake(accountID string) { wakeMode("", accountID, false) }
 
-// wakeMode: forceMode 非空时强制唤醒方式 (来电用 activity)，且不吃冷却。
-func wakeMode(forceMode, accountID string) {
+// wakeCall 来电唤醒: 默认 CALL_MODE=silent, 与普通消息一样按账号广播静默
+// 唤醒 (auto 逻辑), 不强行拉微信页面 (打游戏时不被切走), 微信起来后
+// 原生来电界面/通知自己弹。CALL_MODE=activity 恢复旧的拉页面强唤醒。
+func wakeCall(accountID string) {
+	if getCfg("CALL_MODE") == "activity" {
+		wakeMode("activity", accountID, true)
+	} else {
+		wakeMode("", accountID, true)
+	}
+}
+
+// wakeMode: forceMode 非空时强制唤醒方式; bypassCooldown 时不吃冷却 (来电)。
+func wakeMode(forceMode, accountID string, bypassCooldown bool) {
 	cooldown := time.Duration(0) // 默认无冷却, 信号来就唤醒 (COOLDOWN 可覆盖)
 	if v := getCfg("COOLDOWN"); v != "" {
 		var n int
@@ -297,7 +308,7 @@ func wakeMode(forceMode, accountID string) {
 			cooldown = time.Duration(n) * time.Second
 		}
 	}
-	if forceMode == "" && time.Since(lastWake) < cooldown {
+	if !bypassCooldown && time.Since(lastWake) < cooldown {
 		logf("cooldown, skip wake")
 		return
 	}
@@ -456,7 +467,7 @@ func connectOnce(ctx context.Context) error {
 			case "wake":
 				go wake(pl.AccountID)
 			case "call":
-				go wakeMode("activity", pl.AccountID)
+				go wakeCall(pl.AccountID)
 			case "login_expired", "login_restored":
 				go notifyLogin(event, data)
 			}
@@ -495,6 +506,10 @@ func configPage(w http.ResponseWriter, r *http.Request) {
 	if mode == "" {
 		mode = "auto"
 	}
+	callMode := getCfg("CALL_MODE")
+	if callMode != "activity" {
+		callMode = "silent"
+	}
 	status := "未连接"
 	if isConn {
 		status = "已连接服务器 ✅"
@@ -504,6 +519,12 @@ func configPage(w http.ResponseWriter, r *http.Request) {
 	msg := r.URL.Query().Get("msg")
 	sel := func(v string) string {
 		if mode == v {
+			return " selected"
+		}
+		return ""
+	}
+	csel := func(v string) string {
+		if callMode == v {
 			return " selected"
 		}
 		return ""
@@ -538,6 +559,11 @@ border-radius:8px;padding:12px;font-size:16px}
 <option value="broadcast"%s>broadcast（静默）</option>
 <option value="activity"%s>activity（拉界面）</option>
 </select>
+<label>来电唤醒 CALL_MODE</label>
+<select name="call_mode">
+<option value="silent"%s>silent（静默，不拉页面，推荐）</option>
+<option value="activity"%s>activity（拉起微信页面）</option>
+</select>
 <button type="submit">保存并自动重连</button>
 </form>
 <p class="muted">保存后写入 %s，守护进程自动热加载，无需重启手机。
@@ -549,6 +575,7 @@ border-radius:8px;padding:12px;font-size:16px}
 		pageNonce, html.EscapeString(serverURL),
 		html.EscapeString(maskToken(getCfg("TOKEN"))),
 		sel("auto"), sel("broadcast"), sel("activity"),
+		csel("silent"), csel("activity"),
 		html.EscapeString(primaryPath))
 }
 
@@ -570,6 +597,10 @@ func saveConfig(w http.ResponseWriter, r *http.Request) {
 	if mode != "auto" && mode != "broadcast" && mode != "activity" {
 		mode = "auto"
 	}
+	callMode := r.FormValue("call_mode")
+	if callMode != "activity" {
+		callMode = "silent"
+	}
 	parsed, err := url.Parse(serverURL)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 		http.Redirect(w, r, "/?msg="+url.QueryEscape("服务器地址格式不对，填 IP 或域名即可，如 1.2.3.4"), 303)
@@ -589,6 +620,7 @@ func saveConfig(w http.ResponseWriter, r *http.Request) {
 	merged["SERVER_URL"] = serverURL
 	merged["TOKEN"] = token
 	merged["WAKE_MODE"] = mode
+	merged["CALL_MODE"] = callMode
 	if merged["HOME_AFTER"] == "" {
 		merged["HOME_AFTER"] = "0"
 	}
@@ -600,7 +632,7 @@ func saveConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	var b strings.Builder
 	b.WriteString("# 微信唤醒守护进程配置（配置页自动生成，改后自动热加载）\n")
-	for _, k := range []string{"SERVER_URL", "TOKEN", "WAKE_MODE", "HOME_AFTER", "COOLDOWN", "LOG_FILE", "WAKE_USERS", "ACCOUNT_USERS"} {
+	for _, k := range []string{"SERVER_URL", "TOKEN", "WAKE_MODE", "HOME_AFTER", "COOLDOWN", "LOG_FILE", "WAKE_USERS", "ACCOUNT_USERS", "CALL_MODE"} {
 		if merged[k] != "" {
 			fmt.Fprintf(&b, "%s=%s\n", k, merged[k])
 		}
