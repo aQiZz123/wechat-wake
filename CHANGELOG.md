@@ -4,6 +4,10 @@
 >
 > 模块配置保存在 `/data/adb/wechat-wake/config.env`，覆盖刷入新版不会丢失服务器地址和令牌。
 
+## v2.2.7
+
+- 修复 activity 拉起模式闪退式动画：拉起微信后不再自动回桌面，停留在微信界面；旧配置默认 `HOME_AFTER=1` 刷入时自动改为 0。想恢复回桌面手动设 `HOME_AFTER=1`。
+
 ## v2.2.6
 
 - 修复掉线通知助手装上后收不到广播：广播加 `FLAG_INCLUDE_STOPPED_PACKAGES | FLAG_RECEIVER_FOREGROUND`，新装助手处于 stopped 状态也能弹通知。

@@ -301,7 +301,7 @@ func wakeMode(forceMode string) {
 			run("am", "start", "--user", u, "-n", "com.tencent.mm/.ui.LauncherUI")
 		}
 		time.Sleep(2 * time.Second)
-		if getCfg("HOME_AFTER") != "0" {
+		if getCfg("HOME_AFTER") == "1" { // 默认不回桌面, 避免微信弹出又退回像闪退
 			run("input", "keyevent", "HOME")
 		}
 		return wechatRunning()
@@ -540,7 +540,7 @@ func saveConfig(w http.ResponseWriter, r *http.Request) {
 	merged["TOKEN"] = token
 	merged["WAKE_MODE"] = mode
 	if merged["HOME_AFTER"] == "" {
-		merged["HOME_AFTER"] = "1"
+		merged["HOME_AFTER"] = "0"
 	}
 	if merged["COOLDOWN"] == "" {
 		merged["COOLDOWN"] = "0"

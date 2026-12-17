@@ -72,7 +72,7 @@ function buildConfigText(c) {
     "SERVER_URL=" + c.serverUrl + "\n" +
     "TOKEN=" + c.token + "\n" +
     "WAKE_MODE=" + c.wakeMode + "\n" +
-    "HOME_AFTER=1\nCOOLDOWN=0\nLOG_FILE=/data/local/tmp/wechat-wake.log\n";
+    "HOME_AFTER=0\nCOOLDOWN=0\nLOG_FILE=/data/local/tmp/wechat-wake.log\n";
 }
 function parseConfigText(text) {
   const out = {};
