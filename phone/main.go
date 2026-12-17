@@ -27,6 +27,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -80,7 +82,7 @@ func loadConfig() bool {
 		parsed["SERVER_URL"] = normalizeServerURL(v)
 	}
 	// 环境变量可覆盖（便于测试）
-	for _, k := range []string{"SERVER_URL", "TOKEN", "WAKE_MODE", "WAKE_CMD", "NOTIFY_CMD", "COOLDOWN", "LOG_FILE"} {
+	for _, k := range []string{"SERVER_URL", "TOKEN", "WAKE_MODE", "WAKE_CMD", "NOTIFY_CMD", "COOLDOWN", "LOG_FILE", "WAKE_USERS", "ACCOUNT_USERS"} {
 		if v := os.Getenv(k); v != "" {
 			parsed[k] = v
 		}
@@ -221,6 +223,7 @@ func wakeUsers() []string {
 			}
 		}
 		if len(out) > 0 {
+			sortUsers(out)
 			return out
 		}
 	}
@@ -245,16 +248,48 @@ func wakeUsers() []string {
 	if len(users) == 0 {
 		return []string{"0"}
 	}
+	sortUsers(users)
 	logf("wake users=%v", users)
 	return users
 }
 
+func sortUsers(users []string) {
+	sort.Slice(users, func(i, j int) bool {
+		a, _ := strconv.Atoi(users[i])
+		b, _ := strconv.Atoi(users[j])
+		return a < b
+	})
+}
+
+// selectUsers 按事件账号选要唤醒的 Android 用户, 避免双微信轮流拉页面
+// 最后停在错误微信。返回 (用户列表, 是否已确定账号)。
+//   - ACCOUNT_USERS 映射优先, 如 "1:0,2:999" (账号1->主用户, 账号2->分身)
+//   - 默认按顺序对应: 账号序号 n -> 探测到的第 n 小用户 (1->0, 2->999)
+//   - account 未知/平板无 account/序号超范围: 返回全部用户, 确定=false,
+//     调用方 activity 只拉第一个、其余广播静默, 不轮流弹页面。
+func selectUsers(accountID string) ([]string, bool) {
+	all := wakeUsers()
+	accountID = strings.TrimSpace(accountID)
+	if accountID != "" && accountID != "0" {
+		for _, pair := range strings.Split(getCfg("ACCOUNT_USERS"), ",") {
+			k, v, ok := strings.Cut(strings.TrimSpace(pair), ":")
+			if ok && strings.TrimSpace(k) == accountID && strings.TrimSpace(v) != "" {
+				return []string{strings.TrimSpace(v)}, true
+			}
+		}
+		if n, err := strconv.Atoi(accountID); err == nil && n >= 1 && n <= len(all) {
+			return []string{all[n-1]}, true
+		}
+	}
+	return all, false
+}
+
 var lastWake time.Time
 
-func wake() { wakeMode("") }
+func wake(accountID string) { wakeMode("", accountID) }
 
 // wakeMode: forceMode 非空时强制唤醒方式 (来电用 activity)，且不吃冷却。
-func wakeMode(forceMode string) {
+func wakeMode(forceMode, accountID string) {
 	cooldown := time.Duration(0) // 默认无冷却, 信号来就唤醒 (COOLDOWN 可覆盖)
 	if v := getCfg("COOLDOWN"); v != "" {
 		var n int
@@ -270,7 +305,7 @@ func wakeMode(forceMode string) {
 	mu.Lock()
 	lastEvent = time.Now().Format("2006-01-02 15:04:05")
 	mu.Unlock()
-	logf("wake received")
+	logf("wake received account=%s", accountID)
 
 	if cmd := getCfg("WAKE_CMD"); cmd != "" { // 测试/自定义
 		run("sh", "-c", cmd)
@@ -287,18 +322,29 @@ func wakeMode(forceMode string) {
 	if mode == "" {
 		mode = "auto"
 	}
-	users := wakeUsers()
+	users, known := selectUsers(accountID)
+	logf("wake account=%s known=%v users=%v", accountID, known, users)
+	broadcastOne := func(u string) {
+		run("am", "broadcast", "--user", u, "-n", "com.tencent.mm/.booter.NotifyReceiver")
+		run("am", "startservice", "--user", u, "-n", "com.tencent.mm/.booter.CoreService")
+	}
 	broadcastWake := func() bool {
 		for _, u := range users {
-			run("am", "broadcast", "--user", u, "-n", "com.tencent.mm/.booter.NotifyReceiver")
-			run("am", "startservice", "--user", u, "-n", "com.tencent.mm/.booter.CoreService")
+			broadcastOne(u)
 		}
 		time.Sleep(2 * time.Second)
 		return wechatRunning()
 	}
 	activityWake := func() bool {
-		for _, u := range users {
-			run("am", "start", "--user", u, "-n", "com.tencent.mm/.ui.LauncherUI")
+		if known {
+			// 只拉对应账号页面 (来电停在正确微信)
+			run("am", "start", "--user", users[0], "-n", "com.tencent.mm/.ui.LauncherUI")
+		} else {
+			// 账号未知: 其余用户广播静默, 只拉第一个页面且最后拉, 不轮流弹
+			for _, u := range users[1:] {
+				broadcastOne(u)
+			}
+			run("am", "start", "--user", users[0], "-n", "com.tencent.mm/.ui.LauncherUI")
 		}
 		time.Sleep(2 * time.Second)
 		if getCfg("HOME_AFTER") == "1" { // 默认不回桌面, 避免微信弹出又退回像闪退
@@ -402,11 +448,15 @@ func connectOnce(ctx context.Context) error {
 		} else if strings.HasPrefix(line, "data:") {
 			data = strings.TrimSpace(line[5:])
 		} else if line == "" {
+			var pl struct {
+				AccountID string `json:"account_id"`
+			}
+			json.Unmarshal([]byte(data), &pl)
 			switch event {
 			case "wake":
-				go wake()
+				go wake(pl.AccountID)
 			case "call":
-				go wakeMode("activity")
+				go wakeMode("activity", pl.AccountID)
 			case "login_expired", "login_restored":
 				go notifyLogin(event, data)
 			}
@@ -550,8 +600,10 @@ func saveConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	var b strings.Builder
 	b.WriteString("# 微信唤醒守护进程配置（配置页自动生成，改后自动热加载）\n")
-	for _, k := range []string{"SERVER_URL", "TOKEN", "WAKE_MODE", "HOME_AFTER", "COOLDOWN", "LOG_FILE"} {
-		fmt.Fprintf(&b, "%s=%s\n", k, merged[k])
+	for _, k := range []string{"SERVER_URL", "TOKEN", "WAKE_MODE", "HOME_AFTER", "COOLDOWN", "LOG_FILE", "WAKE_USERS", "ACCOUNT_USERS"} {
+		if merged[k] != "" {
+			fmt.Fprintf(&b, "%s=%s\n", k, merged[k])
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(primaryPath), 0700); err != nil {
 		http.Error(w, "创建配置目录失败: "+err.Error(), 500)

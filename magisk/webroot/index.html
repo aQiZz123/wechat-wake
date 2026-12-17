@@ -43,6 +43,9 @@ Magisk 用户可用手机浏览器打开 http://127.0.0.1:18790 配置。
 <option value="broadcast">broadcast（静默广播）</option>
 <option value="activity">activity（拉起界面）</option>
 </select>
+<label for="accountUsers">账号对应用户 ACCOUNT_USERS（双微信可选）</label>
+<input id="accountUsers" placeholder="如 1:0,2:999（留空自动：账号1→主微信，账号2→分身）" autocomplete="off" autocapitalize="off">
+<p class="muted">双微信时来电/消息只拉对应微信，不轮流弹页面。格式 账号序号:Android用户ID，逗号分隔。</p>
 <p class="err" id="err"></p>
 <button id="saveBtn">保存并自动重连</button>
 <button id="testBtn" class="ghost">测试唤醒微信</button>
@@ -55,7 +58,7 @@ const CONFIG_PATH = "/data/adb/wechat-wake/config.env";
 const FALLBACK_PATH = "/data/adb/modules/wechat-wake-on-push/config.env";
 
 // ---- 纯函数（可单测）----
-function validateConfig(serverUrl, token, wakeMode) {
+function validateConfig(serverUrl, token, wakeMode, accountUsers) {
   serverUrl = String(serverUrl || "").trim().replace(/\/+$/, "");
   if (serverUrl && serverUrl.indexOf("://") < 0) serverUrl = "http://" + serverUrl;
   if (/^http:\/\/[^\/:]+$/.test(serverUrl)) serverUrl += ":18787"; // 端口固定，不用填
@@ -65,14 +68,18 @@ function validateConfig(serverUrl, token, wakeMode) {
   if (!/^[A-Za-z0-9_\-]{8,128}$/.test(token))
     return {ok:false, error:"令牌格式不对（8-128 位字母/数字/-/_）"};
   if (["auto","broadcast","activity"].indexOf(wakeMode) < 0) wakeMode = "auto";
-  return {ok:true, serverUrl:serverUrl, token:token, wakeMode:wakeMode};
+  accountUsers = String(accountUsers || "").trim().replace(/\s+/g, "");
+  if (accountUsers && !/^\d+:\d+(,\d+:\d+)*$/.test(accountUsers))
+    return {ok:false, error:"ACCOUNT_USERS 格式不对，如 1:0,2:999，留空自动对应"};
+  return {ok:true, serverUrl:serverUrl, token:token, wakeMode:wakeMode, accountUsers:accountUsers};
 }
 function buildConfigText(c) {
   return "# 微信唤醒守护进程配置（KSU 设置页生成，改后自动热加载）\n" +
     "SERVER_URL=" + c.serverUrl + "\n" +
     "TOKEN=" + c.token + "\n" +
     "WAKE_MODE=" + c.wakeMode + "\n" +
-    "HOME_AFTER=0\nCOOLDOWN=0\nLOG_FILE=/data/local/tmp/wechat-wake.log\n";
+    "HOME_AFTER=0\nCOOLDOWN=0\nLOG_FILE=/data/local/tmp/wechat-wake.log\n" +
+    (c.accountUsers ? "ACCOUNT_USERS=" + c.accountUsers + "\n" : "");
 }
 function parseConfigText(text) {
   const out = {};
@@ -121,6 +128,7 @@ async function loadConfig() {
   if (cfg.SERVER_URL && cfg.SERVER_URL.indexOf("__") < 0) $("serverUrl").value = cfg.SERVER_URL;
   if (cfg.TOKEN && cfg.TOKEN.indexOf("__") < 0) $("token").value = cfg.TOKEN;
   if (cfg.WAKE_MODE) $("wakeMode").value = cfg.WAKE_MODE;
+  if (cfg.ACCOUNT_USERS) $("accountUsers").value = cfg.ACCOUNT_USERS;
 }
 async function refreshStatus() {
   if (!window.ksu) { $("status").textContent = "未在 KernelSU 管理器中打开"; return; }
@@ -136,7 +144,7 @@ async function refreshStatus() {
 }
 async function save() {
   $("err").textContent = "";
-  const v = validateConfig($("serverUrl").value, $("token").value, $("wakeMode").value);
+  const v = validateConfig($("serverUrl").value, $("token").value, $("wakeMode").value, $("accountUsers").value);
   if (!v.ok) { $("err").textContent = v.error; return; }
   try {
     const r = await ksuExec(buildSaveCommand(buildConfigText(v)));
