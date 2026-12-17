@@ -545,7 +545,7 @@ class Debouncer:
     at most `max_wait` after the first pending event. Pure logic, clock
     injected for tests."""
 
-    def __init__(self, quiet: float = 3.0, max_wait: float = 15.0):
+    def __init__(self, quiet: float = 1.0, max_wait: float = 2.0):
         self.quiet = quiet
         self.max_wait = max_wait
         self._pending: dict[str, Event] = {}
@@ -560,6 +560,10 @@ class Debouncer:
         self._last_at = now
         for e in events:  # latest per sender wins
             self._pending[e.sender] = e
+
+    @property
+    def has_pending(self) -> bool:
+        return bool(self._pending)
 
     def ready(self, now: float) -> bool:
         if not self._pending:

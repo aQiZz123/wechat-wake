@@ -487,8 +487,28 @@ def main() -> int:
             badge_monitor.update(red)
             log(f"角标监测基线：红色像素 {red}，导航中心 {nav['center']}。",
                   flush=True)
-    debouncer = Debouncer(quiet=args.quiet)
+    debouncer = Debouncer(quiet=args.quiet, max_wait=2.0)
     debounce_since: float | None = None
+
+    def flush_pending(now: float, force: bool = False) -> None:
+        """Send debounced events; force=True before a blocking diff
+        (snapshot+double-click takes seconds) so an already-detected
+        event is never held hostage by the next diff."""
+        nonlocal debounce_since
+        if not debouncer.has_pending:
+            return
+        if not force and not debouncer.ready(now):
+            return
+        pending = debouncer.flush()
+        if debounce_since is not None:
+            log(f"[耗时] 防抖等待 {int((now - debounce_since) * 1000)}ms"
+                f"（{len(pending)} 条）。", flush=True)
+            debounce_since = None
+        if read_suppressor.active(now):
+            log("角标消失后抑制已读同步变化"
+                f"（丢弃 {len(pending)} 条待推送）。", flush=True)
+        else:
+            push_events(pending, dry_run=args.dry_run)
     badge_trigger_at: float | None = None
     last_db_sig = db_signature(args.db_glob)
     last_poll = time.monotonic()
@@ -496,17 +516,7 @@ def main() -> int:
     while True:
         time.sleep(0.5)
         now = time.monotonic()
-        if debouncer.ready(now):
-            pending = debouncer.flush()
-            if debounce_since is not None:
-                log(f"[耗时] 防抖等待 {int((now - debounce_since) * 1000)}ms"
-                    f"（{len(pending)} 条）。", flush=True)
-                debounce_since = None
-            if read_suppressor.active(now):
-                log("角标消失后抑制已读同步变化"
-                      f"（丢弃 {len(pending)} 条待推送）。", flush=True)
-            else:
-                push_events(pending, dry_run=args.dry_run)
+        flush_pending(now)
 
         db_changed = False
         if args.db_glob:
@@ -547,6 +557,9 @@ def main() -> int:
                 and now - last_poll < args.interval:
             continue
         last_poll = now
+        # Never let a detected event wait behind this diff (snapshot
+        # ~1.4s, badge double-click +2.5s): send pending first.
+        flush_pending(time.monotonic(), force=True)
         _diff_t0 = time.monotonic()
         _was_badge = badge_triggered
         try:
@@ -583,7 +596,7 @@ def main() -> int:
                       flush=True)
                 _dbl_t0 = time.monotonic()
                 double_click_nav(nav["center"])
-                time.sleep(0.8)
+                time.sleep(0.5)
                 try:
                     root2, _ = snapshot(args.app)
                 except AtspiUnavailable:
@@ -636,9 +649,14 @@ def main() -> int:
             _aid, _aname = account_info()
             log(f"检测到变化[{_aname or _aid or 'default'}]:",
                   [e.describe() for e in events], flush=True)
-            if any(is_call_event(e) for e in events):
-                # 来电等不起防抖，立即推送，手机端走 activity 强唤醒
-                push_events(events, dry_run=args.dry_run)
+            if any(is_call_event(e) for e in events) or _was_badge:
+                # 来电/角标触发等不起防抖（角标差分本身已耗时数秒），
+                # 立即推送；待发事件合并一起发，避免重复唤醒
+                merged = {e.sender: e for e in debouncer.flush()}
+                debounce_since = None
+                for e in events:
+                    merged[e.sender] = e
+                push_events(list(merged.values()), dry_run=args.dry_run)
             else:
                 if debounce_since is None:
                     debounce_since = time.monotonic()

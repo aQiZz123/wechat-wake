@@ -2,7 +2,8 @@
 """Unit tests for session extraction / merge (scroll false-positive fix)."""
 import unittest
 
-from atspi_common import (BadgeMonitor, Entry, Node, ReadSyncSuppressor,
+from atspi_common import (BadgeMonitor, Debouncer, Entry, Event, Node,
+                          ReadSyncSuppressor,
                           count_red_pixels, extract_entries, find_chat_nav,
                           merge_entries)
 
@@ -148,6 +149,19 @@ class BadgeTest(unittest.TestCase):
         self.assertEqual(m.update(110, 1.0), "grow")
         self.assertIsNone(m.update(120, 1.5))  # animation frame, coalesced
         self.assertEqual(m.update(130, 4.0), "grow")
+
+
+class DebouncerTest(unittest.TestCase):
+    def test_max_wait_caps_latency(self):
+        d = Debouncer(quiet=1.0, max_wait=2.0)
+        d.add([Event(sender="张三", preview="a")], 0.0)
+        self.assertTrue(d.has_pending)
+        self.assertFalse(d.ready(0.5))
+        d.add([Event(sender="李四", preview="b")], 1.5)  # resets quiet
+        self.assertFalse(d.ready(2.4 - 0.5))
+        self.assertTrue(d.ready(2.0))  # max_wait from first event wins
+        self.assertEqual(len(d.flush()), 2)
+        self.assertFalse(d.has_pending)
 
 
 if __name__ == "__main__":
