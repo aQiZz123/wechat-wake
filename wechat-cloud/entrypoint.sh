@@ -48,6 +48,28 @@ WECHAT_BIN="$(find_wechat_bin)"
 [ -n "$WECHAT_BIN" ] || { log "wechat binary not found"; exit 1; }
 log "wechat bin: $WECHAT_BIN"
 
+# Persist machine-id in the data volume: a recreated container (hot
+# update) must keep the same device identity, or WeChat may treat it
+# as a new device and drop the login. Hostname/MAC are pinned in the
+# generated compose file for the same reason.
+if [ "$(id -u)" = "0" ]; then
+  MID_FILE="$HOME/.machine-id"
+  if grep -Eq '^[0-9a-f]{32}$' "$MID_FILE" 2>/dev/null; then
+    MID="$(cat "$MID_FILE")"
+  elif grep -Eq '^[0-9a-f]{32}$' /etc/machine-id 2>/dev/null; then
+    MID="$(cat /etc/machine-id)"
+    printf '%s\n' "$MID" > "$MID_FILE"
+  else
+    MID="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+    printf '%s\n' "$MID" > "$MID_FILE"
+  fi
+  printf '%s\n' "$MID" > /etc/machine-id 2>/dev/null || true
+  mkdir -p /var/lib/dbus 2>/dev/null || true
+  printf '%s\n' "$MID" > /var/lib/dbus/machine-id 2>/dev/null || true
+  chown wechat:wechat "$MID_FILE" 2>/dev/null || true
+  chmod 644 "$MID_FILE" 2>/dev/null || true
+fi
+
 # Run the whole session as non-root user (Qt AT-SPI does not register as root)
 if [ "$(id -u)" = "0" ]; then
   chown -R wechat:wechat "$HOME" "$CACHE" "$XDG_RUNTIME_DIR" 2>/dev/null || true
@@ -106,9 +128,27 @@ else
   log "no /run/secrets/relay.env, watcher disabled"
 fi
 
-while true; do
+# Graceful stop: docker stop sends TERM to PID 1 (this script).
+# Forward it to WeChat and wait, so it can flush login state instead
+# of being SIGKILLed after the grace period (compose sets 30s).
+STOPPING=0
+WECHAT_PID=""
+on_term() {
+  STOPPING=1
+  log "received TERM, stopping wechat gracefully"
+  if [ -n "$WECHAT_PID" ]; then
+    kill -TERM "$WECHAT_PID" 2>/dev/null || true
+  fi
+}
+trap on_term TERM INT
+
+while [ "$STOPPING" = "0" ]; do
   "$WECHAT_BIN" &
-  wait $! || true
+  WECHAT_PID=$!
+  wait "$WECHAT_PID" || true
+  WECHAT_PID=""
+  [ "$STOPPING" = "1" ] && break
   log "wechat exited, restart in 5s"
   sleep 5
 done
+log "entrypoint exiting"

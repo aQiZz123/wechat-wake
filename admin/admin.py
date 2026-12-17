@@ -283,12 +283,24 @@ def render_compose(accounts):
     ]
     for a in accounts:
         mem = a["mem_limit_mb"]
+        # 固定 hostname/MAC：容器重建（热更新）时设备标识不变，
+        # 否则微信可能把新容器当新设备、登录态失效需重扫。
+        # machine-id 由 entrypoint 持久化到数据目录（见 entrypoint.sh）。
+        try:
+            acct_num = int(a["id"])
+        except (TypeError, ValueError):
+            acct_num = 0
+        mac = "02:57:57:00:%02x:%02x" % ((acct_num >> 8) & 0xFF,
+                                         acct_num & 0xFF)
         lines += [
             "  wechat-%s:" % a["id"],
             "    build: .",
             "    image: wechat-cloud:latest",
             "    container_name: %s" % a["container"],
+            "    hostname: wechat-wake-%s" % a["id"],
+            "    mac_address: \"%s\"" % mac,
             "    restart: unless-stopped",
+            "    stop_grace_period: 30s",
             "    mem_limit: %dm" % mem,
             "    memswap_limit: %dm" % (mem * 2),
             "    cpus: 1.5",
@@ -303,6 +315,9 @@ def render_compose(accounts):
             "    environment:",
             "      TZ: Asia/Shanghai",
             '      ACCOUNT_ID: "%s"' % a["id"],
+            "    networks:",
+            "      default:",
+            '        mac_address: "%s"' % mac,
         ]
     return "\n".join(lines) + "\n"
 
@@ -972,7 +987,17 @@ class Updater:
                     self.admin_changed = True
                     if os.environ.get("UPDATE_SKIP_DOCKER") != "1":
                         self.log("重建微信容器镜像并重启账号容器",
-                                 "期间唤醒暂停，更新后可能需要重新扫码")
+                                 "期间唤醒暂停；设备标识已固定，"
+                                 "一般无需重新扫码")
+                        # 用新版 admin 重新生成 compose（固定
+                        # hostname/MAC 等），再重建容器；旧版 updater
+                        # 跑的是旧代码，这一步从下一次更新起生效，
+                        # 本次靠后台重启时 ensure_accounts 同步。
+                        try:
+                            sync_compose(load_accounts())
+                        except Exception as e:
+                            self.log("同步 compose 失败（沿用旧文件）",
+                                     str(e)[:120])
                         compose = compose_cmd()
                         if not compose:
                             raise RuntimeError("未找到 Docker Compose")
@@ -1117,7 +1142,7 @@ iframe{width:100%;height:620px;border:1px solid #dde3e9;border-radius:10px;backg
    最新版本：<b id="latestVersion">-</b>
    <span id="updateChecked"></span></p>
   <p class="muted">热更新会下载最新代码、备份后覆盖程序文件、重建微信容器
-   并重启服务，微信数据/令牌/密码保留；<b>更新后微信可能掉登录，需要重新扫码</b>。
+   并重启服务，微信数据/令牌/密码保留；容器设备标识已固定，<b>一般不用重新扫码</b>（首次升级到带此修复的版本可能需重扫一次）。
    手机模块/平板 App 不热更新，有新版到 Releases 下载覆盖安装。</p>
   <div class="row">
    <button class="ghost" onclick="checkUpdate(true)">检查更新</button>
@@ -1304,7 +1329,7 @@ async function pollUpdate(){
   if(!updatePoll)updatePoll=setInterval(pollUpdate,3000)}}
 async function startUpdate(){
  if(!confirm('开始热更新？\\n\\n会重建微信容器并重启服务，期间唤醒暂停；'+
-  '更新后微信可能掉登录，需要重新扫码。失败会自动回滚。'))return;
+  '容器设备标识已固定，一般不用重新扫码（首次升级到带此修复的版本可能需重扫一次）。失败会自动回滚。'))return;
  const r=await api('/api/update/start',{method:'POST',
   headers:{'Content-Type':'application/json'},body:'{}'});
  const d=await r.json().catch(()=>({}));
