@@ -582,7 +582,7 @@ def main() -> int:
         if entries or baseline:
             events = merge_entries(baseline, entries)
             if badge_triggered \
-                    and not events and entries \
+                    and not events \
                     and badge_dblclick and nav:
                 # Badge changed (appear/grow/shrink: digit shape
                 # changes can shrink red area even for new messages)
@@ -605,7 +605,12 @@ def main() -> int:
                     events += merge_entries(
                         baseline, extract_entries(root2))
                 log(f"[耗时] 双击定位+再差分 {_ms(_dbl_t0)}ms。", flush=True)
-                if not events:
+                if not events and badge_reason in ("appear", "grow"):
+                    log("双击定位后仍无差分事件，角标出现/增长"
+                        "直接唤醒。", flush=True)
+                    events = [Event(sender="微信", preview="新消息",
+                                    kind="new")]
+                elif not events:
                     log("双击定位后仍无差分事件（不做全量滚动）。",
                           flush=True)
                 # Restore list to top for the regular poll/scroll.
@@ -622,11 +627,54 @@ def main() -> int:
                 except Exception as exc:
                     log(f"滚动扫描失败: {exc}", file=sys.stderr, flush=True)
         else:
+            # Weak mode: no session rows extract (e.g. list full of
+            # single-line folded rows). Badge double-click must still
+            # run here -- requiring entries for it meant badge changes
+            # on such accounts never located/relayed the sender.
             texts = collect_texts(root)
             new_texts = diff_texts(prev_texts, texts)
             prev_texts = texts
             events = [Event(sender="微信", preview=t, kind="new")
                       for t in new_texts[:3]]
+            if badge_triggered and not events \
+                    and badge_dblclick and nav:
+                log("角标变化但可见区无差分（弱模式），"
+                    "双击导航图标定位未读会话。", flush=True)
+                _dbl_t0 = time.monotonic()
+                double_click_nav(nav["center"])
+                time.sleep(0.5)
+                try:
+                    root2, _ = snapshot(args.app)
+                except AtspiUnavailable:
+                    root2 = None
+                if root2 is not None:
+                    texts2 = collect_texts(root2)
+                    new2 = diff_texts(prev_texts, texts2)
+                    prev_texts = texts2
+                    events = [Event(sender="微信", preview=t,
+                                    kind="new") for t in new2[:3]]
+                    entries2 = extract_entries(root2)
+                    if entries2:
+                        events += merge_entries(baseline, entries2)
+                log(f"[耗时] 双击定位+再差分 {_ms(_dbl_t0)}ms。",
+                    flush=True)
+                if not events and badge_reason in ("appear", "grow"):
+                    # Badge appeared/grew is a reliable new-message
+                    # signal even if the sender can't be read: wake
+                    # generically rather than miss it. Shrink alone
+                    # may be a read elsewhere, so no generic wake.
+                    log("双击定位后仍无差分事件，角标出现/增长"
+                        "直接唤醒。", flush=True)
+                    events = [Event(sender="微信", preview="新消息",
+                                    kind="new")]
+                elif not events:
+                    log("双击定位后仍无差分事件（不做全量滚动）。",
+                        flush=True)
+                center = session_list_center(root)
+                if center:
+                    _xdotool("mousemove", str(center[0]),
+                             str(center[1]), "click", "--repeat",
+                             "90", "--delay", "10", "4")
         _diff_ms = _ms(_diff_t0)
         if _was_badge or _diff_ms > 1000:
             _src = "角标差分" if _was_badge else "轮询差分"
