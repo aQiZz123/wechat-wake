@@ -568,6 +568,23 @@ def wake_health():
         return None
 
 
+def wait_wake_health(timeout_sec=30):
+    """重启后等信号服务真正监听再判定。
+
+    systemctl restart 返回时进程可能还没开始监听，单次探活连接被拒
+    就判失败会触发回滚、白白重建一遍容器（登录态跟着掉）。
+    这里轮询到超时才算真无响应。
+    """
+    deadline = time.time() + timeout_sec
+    while True:
+        health = wake_health()
+        if health:
+            return health
+        if time.time() >= deadline:
+            return None
+        time.sleep(1)
+
+
 def wake_recent():
     """信号服务最近事件（带账号名，需令牌鉴权）。"""
     token = read_wake_token()
@@ -1010,9 +1027,10 @@ class Updater:
                     self.log("重启信号服务与后台")
                     self.restart_services(admin=False)
                     if os.environ.get("UPDATE_SKIP_SYSTEMCTL") != "1":
-                        health = wake_health()
+                        health = wait_wake_health()
                         if not health:
-                            raise RuntimeError("信号服务重启后无响应")
+                            raise RuntimeError(
+                                "信号服务重启后 30 秒仍无响应")
                 except Exception:
                     self.rollback()
                     raise
